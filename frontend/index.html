@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en-IN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#1e40af" />
+    <meta name="description" content="ClassSync - Real-time accessible classroom captions, speech recognition, and AI notes compliant with RPwD Act 2016 and DPDP Act 2023." />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>ClassSync · Accessible Real-time Captions &amp; AI Notes</title>
+  </head>
+  <body>
+    <!-- Accessibility: Screen-reader live region for live real-time captions (WCAG 2.2 AA) -->
+    <div id="a11y-live-region" aria-live="polite" aria-atomic="true" class="sr-only" role="status"></div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('/sw.js').catch(() => {});
+        });
+      }
+    </script>
+  </body>
+</html>

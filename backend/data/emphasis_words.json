@@ -1,0 +1,175 @@
+{
+  "threshold": 2,
+  "repeat_window_s": 90,
+  "repeat_similarity": 0.75,
+  "rules": {
+    "en": {
+      "strong_cues": [
+        "definitely on the exam",
+        "final exam question",
+        "crucial for exams",
+        "important problem",
+        "must remember",
+        "write this down",
+        "key takeaway",
+        "critical concept",
+        "very important note",
+        "guaranteed to appear"
+      ],
+      "medium_cues": [
+        "note that",
+        "pay attention",
+        "crucial",
+        "essential",
+        "core concept",
+        "in other words",
+        "to summarize",
+        "keep in mind",
+        "take note"
+      ],
+      "real_definitions": [
+        "is defined as",
+        "is termed as",
+        "is called",
+        "is referred to as",
+        "refers to",
+        "denoted by",
+        "meaning that"
+      ],
+      "announcements": [
+        "definition of",
+        "the definition is as follows",
+        "what is",
+        "let's look at the definition",
+        "first the definition",
+        "discussing the definition"
+      ],
+      "homework_deadlines": [
+        "homework due",
+        "assignment deadline",
+        "submit by",
+        "due date",
+        "submission deadline",
+        "due tomorrow",
+        "due next week"
+      ]
+    },
+    "hi": {
+      "strong_cues": [
+        "परीक्षा में जरूर आएगा",
+        "फाइनल एग्जाम",
+        "महत्वपूर्ण प्रश्न",
+        "ज़रूर याद रखें",
+        "कॉपी में लिख लो",
+        "बहुत जरूरी बात",
+        "मुख्य बिंदु",
+        "खास ध्यान दें"
+      ],
+      "medium_cues": [
+        "ध्यान दें",
+        "मुख्य बात",
+        "संक्षेप में",
+        "सरल शब्दों में",
+        "याद रहे",
+        "मूल सिद्धांत"
+      ],
+      "real_definitions": [
+        "कहा जाता है",
+        "परिभाषित किया जाता है",
+        "कहलाता है",
+        "का अर्थ है",
+        "से तात्पर्य है",
+        "के रूप में जाना जाता है"
+      ],
+      "announcements": [
+        "की परिभाषा",
+        "परिभाषा इस प्रकार है",
+        "क्या होता है",
+        "पहले परिभाषा देखते हैं",
+        "परिभाषा क्या है"
+      ],
+      "homework_deadlines": [
+        "असाइनमेंट जमा करना है",
+        "अंतिम तिथि",
+        "होमवर्क जमा करें",
+        "डेडलाइन",
+        "कल तक जमा करें"
+      ]
+    },
+    "hinglish": {
+      "strong_cues": [
+        "exam me pakka aayega",
+        "final exam question",
+        "zaroor yaad rakhna",
+        "copy me likh lo",
+        "bahut important hai",
+        "pakka aane wala hai",
+        "note kar lo"
+      ],
+      "medium_cues": [
+        "dhyan dena",
+        "dhyan se suno",
+        "in short",
+        "yaad rakhna",
+        "simple words me",
+        "notice karo"
+      ],
+      "real_definitions": [
+        "ko kehte hain",
+        "define kiya jata hai",
+        "ka matlab hai",
+        "kehlata hai",
+        "is known as"
+      ],
+      "announcements": [
+        "ki definition",
+        "definition ye hai",
+        "kya hota hai",
+        "pehle definition dekhte hain"
+      ],
+      "homework_deadlines": [
+        "assignment submit karna",
+        "submission deadline",
+        "homework due hai",
+        "last date",
+        "kal tak submit"
+      ]
+    },
+    "mr": {
+      "strong_cues": [
+        "परीक्षेत नक्की विचारले जाईल",
+        "महत्त्वाचा प्रश्न",
+        "नक्की लक्षात ठेवा",
+        "वहीत लिहून घ्या",
+        "अतिशय महत्त्वाचे",
+        "मुख्य मुद्दा",
+        "खास लक्ष द्या"
+      ],
+      "medium_cues": [
+        "लक्ष द्या",
+        "थोडक्यात सांगायचे तर",
+        "लक्षात ठेवा",
+        "महत्त्वाचे म्हणजे"
+      ],
+      "real_definitions": [
+        "असे म्हटले जाते",
+        "म्हणून ओळखले जाते",
+        "अशी व्याख्या केली जाते",
+        "म्हणजेच",
+        "असे म्हणतात"
+      ],
+      "announcements": [
+        "याची व्याख्या",
+        "व्याख्या पुढीलप्रमाणे",
+        "म्हणजे काय",
+        "आधी व्याख्या पाहू"
+      ],
+      "homework_deadlines": [
+        "गृहपाठ सादर करणे",
+        "अंतिम मुदत",
+        "स्वाध्याय जमा करा",
+        "डेडलाइन"
+      ]
+    }
+  }
+}

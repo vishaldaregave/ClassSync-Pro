@@ -1,0 +1,62 @@
+{
+ "_note": "Built-in term lists per subject. A session whose title / subject tags / course name contains one of `match` (and none of `unless`) receives these terms for ASR hotword biasing and local phonetic term fixing. records/subject_terms.json, if present, overrides this file.",
+ "subjects": [
+  {
+   "name": "Engineering Mathematics",
+   "match": ["Mathematics", "Calculus", "Linear Algebra", "Differential Equations", "Probability"],
+   "terms": [
+    "calculus", "derivative", "partial derivative", "differential equation", "integration",
+    "matrix", "determinant", "eigenvalue", "eigenvector", "limit", "continuity",
+    "Fourier series", "Taylor series", "Laplace transform", "probability distribution",
+    "binomial theorem", "permutation", "combination", "coordinate geometry",
+    "trigonometry", "vector algebra", "Lagrange mean value theorem", "L'Hopital rule",
+    "Green theorem", "Gauss divergence theorem", "Stokes theorem"
+   ]
+  },
+  {
+   "name": "Applied Physics",
+   "match": ["Physics", "Mechanics", "Electromagnetism", "Optics", "Quantum"],
+   "terms": [
+    "kinematics", "thermodynamics", "electromagnetism", "electromagnetic induction",
+    "Maxwell equations", "photoelectric effect", "Bohr model", "De Broglie wavelength",
+    "Schrodinger equation", "simple harmonic motion", "wave optics", "diffraction",
+    "polarization", "capacitance", "inductance", "alternating current", "Coulomb law",
+    "Gauss law", "Ampere circuital law", "Faraday law", "Lenz law",
+    "Doppler effect", "Bernoulli principle", "Carnot cycle"
+   ]
+  },
+  {
+   "name": "Engineering Chemistry",
+   "match": ["Chemistry", "Organic", "Inorganic", "Physical Chemistry"],
+   "terms": [
+    "chemical bonding", "periodic table", "thermodynamics", "electrochemistry",
+    "chemical kinetics", "organic chemistry", "reaction mechanism",
+    "coordination compounds", "equilibrium", "Le Chatelier principle",
+    "hybridization", "polymer", "biomolecule", "oxidation reduction",
+    "enthalpy", "entropy", "Gibbs free energy"
+   ]
+  },
+  {
+   "name": "Electrical & Electronics Engineering",
+   "match": ["Electrical", "Electronics", "Circuits", "Signals", "Analog", "Digital"],
+   "terms": [
+    "Kirchhoff current law", "Kirchhoff voltage law", "Thevenin theorem",
+    "Norton theorem", "superposition theorem", "operational amplifier",
+    "transistor", "MOSFET", "diode", "rectifier", "digital logic gates",
+    "flip flop", "microcontroller", "microprocessor", "impedance",
+    "resonance", "semiconductor"
+   ]
+  },
+  {
+   "name": "Computer Science & Engineering",
+   "match": ["Computer", "Algorithms", "Data Structures", "Operating Systems", "Database", "Networks", "Programming"],
+   "terms": [
+    "data structures", "binary search tree", "algorithm complexity",
+    "dynamic programming", "recursion", "graph traversal", "Dijkstra algorithm",
+    "relational database", "normalization", "operating system", "deadlock",
+    "virtual memory", "paging", "compiler design", "object oriented programming",
+    "inheritance", "polymorphism", "encapsulation", "socket programming"
+   ]
+  }
+ ]
+}

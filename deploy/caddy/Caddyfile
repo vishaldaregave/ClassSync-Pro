@@ -1,0 +1,43 @@
+# EEClass India Caddyfile with Automatic TLS & Hardened Headers
+
+{
+    # Log formatted with ISO 8601 timestamps for CERT-In compliance
+    log {
+        output file /var/log/caddy/access.log {
+            roll_size 50mb
+            roll_keep 30
+            roll_keep_for 180d
+        }
+        format json {
+            time_format "iso8601"
+        }
+    }
+}
+
+classroom.institution.edu.in, eeclass.local {
+    # Automatic HTTPS via Let's Encrypt / ZeroSSL or internal CA
+    tls internal
+
+    # Security Headers
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(self), geolocation=()"
+        Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:; frame-ancestors 'self';"
+    }
+
+    # Request size limit (250MB)
+    request_body {
+        max_size 250MB
+    }
+
+    # Reverse proxy to EEClass backend running locally
+    reverse_proxy 127.0.0.1:5901 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Classroom Live Captions</title>
+  <link rel="stylesheet" href="taskpane.css"/>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+</head>
+<body>
+  <div id="app">
+
+    <header>
+      <div class="row">
+        <span id="dot" class="dot off"></span>
+        <span id="conn">Connecting to local server…</span>
+      </div>
+      <div class="meter"><div id="level"></div></div>
+    </header>
+
+    <!-- Pre-start settings -->
+    <section id="setup">
+      <label>Course Title
+        <input id="title" type="text" placeholder="e.g.: Mathematics Lecture 1" autocomplete="off"/>
+      </label>
+
+      <label>Audio Source
+        <select id="device"></select>
+      </label>
+      <div class="hint" id="devhint">In-person classes: select microphone; online classes: select system loopback audio.</div>
+
+      <label>Recognition Model
+        <select id="model">
+          <option value="small">small — Fast, standard accuracy</option>
+          <option value="large-v3-turbo">large-v3-turbo — Slower, higher accuracy</option>
+          <option value="medium">medium — Resource intensive</option>
+        </select>
+      </label>
+
+      <label>Silence gap for new paragraph: <b id="gapval">1.5</b> s
+        <input id="gap" type="range" min="0.6" max="4" step="0.1" value="1.5"/>
+      </label>
+    </section>
+
+    <div class="btns">
+      <button id="start" class="primary">Start Listening</button>
+      <button id="stop" class="danger" hidden>Stop and Save</button>
+    </div>
+    <div class="btns sub" hidden id="subbtns">
+      <button id="pause">Pause</button>
+      <button id="mark">Mark Next Sentence as Key Point</button>
+    </div>
+
+    <section id="opts">
+      <label class="ck"><input type="checkbox" id="toWord" checked/> Insert into current document</label>
+      <label class="ck"><input type="checkbox" id="follow" checked/> Auto-scroll to latest content</label>
+      <label class="ck"><input type="checkbox" id="onlyKey"/> Only insert key points (concise)</label>
+    </section>
+
+    <section id="speakers" hidden>
+      <h3>Speakers <span class="tip">Click name to rename; updates across document</span></h3>
+      <div id="spklist"></div>
+    </section>
+
+    <section id="statbar" hidden>
+      <span id="stat-time">00:00</span>
+      <span id="stat-lines">0 lines</span>
+      <span id="stat-lag" title="Recognition backlog. Persistently >3 indicates CPU lag; switch to small model">Backlog 0</span>
+      <span id="stat-rtf" title="Real-time factor; must be < 1.0">RTF -</span>
+    </section>
+
+    <section id="live">
+      <h3>Live Captions</h3>
+      <div id="lines"></div>
+    </section>
+
+    <footer>
+      <div id="recdir"></div>
+      <div id="notice"></div>
+    </footer>
+  </div>
+
+  <script src="taskpane.js"></script>
+</body>
+</html>

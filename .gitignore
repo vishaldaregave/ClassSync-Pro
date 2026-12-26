@@ -1,0 +1,47 @@
+# Environment secrets and credentials (DPDP & CERT-In compliance: never commit secrets)
+.env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
+*.cert
+service/config.json
+service/token.txt
+service/certs/
+backend/service/config.json
+backend/service/token.txt
+backend/service/certs/
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Dependencies
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Local data, models, records, and logs
+records/
+backend/records/
+*.log
+models/
+service/models/
+backend/service/models/
+
+# Build artifacts
+frontend/dist/
+frontend/out/
+dist/
+out/
+build/
+
+# System / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,13 @@
+# Environment secrets and credentials
+.env
+.env.*
+*.env
+service/config.json
+service/token.txt
+service/certs/
+service/models/
+service/__pycache__/
+__pycache__/
+.venv/
+records/
+*.log

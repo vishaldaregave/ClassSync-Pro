@@ -1,0 +1,102 @@
+[
+  {
+    "id": "clip_01",
+    "language": "en-IN",
+    "domain": "Physics",
+    "text": "Good morning class, today we will derive Maxwell equations for electric flux.",
+    "duration_s": 4.5,
+    "pitch": 130.0,
+    "file": "eval\\audio\\clip_01.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_02",
+    "language": "en-IN",
+    "domain": "Mathematics",
+    "text": "Notice that the eigenvalue of this matrix determines the stability of the dynamic system.",
+    "duration_s": 5.0,
+    "pitch": 140.0,
+    "file": "eval\\audio\\clip_02.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_03",
+    "language": "hi",
+    "domain": "Physics",
+    "text": "आज हम न्यूटन के गति के नियमों और संवेग के संरक्षण को समझेंगे।",
+    "duration_s": 4.8,
+    "pitch": 125.0,
+    "file": "eval\\audio\\clip_03.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_04",
+    "language": "hi",
+    "domain": "Physics",
+    "text": "विद्युत धारा आवेश के प्रवाह की दर को कहा जाता है, इसे ध्यान से नोट करें।",
+    "duration_s": 5.2,
+    "pitch": 135.0,
+    "file": "eval\\audio\\clip_04.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_05",
+    "language": "hinglish",
+    "domain": "Electrical Engineering",
+    "text": "Ye theorem exam me pakka aayega, sabhi students Kirchhoff current law ache se padh lo.",
+    "duration_s": 5.5,
+    "pitch": 145.0,
+    "file": "eval\\audio\\clip_05.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_06",
+    "language": "hinglish",
+    "domain": "Electronics",
+    "text": "Jab temperature badhta hai to resistance semiconductor me decrease hoti hai.",
+    "duration_s": 5.0,
+    "pitch": 130.0,
+    "file": "eval\\audio\\clip_06.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_07",
+    "language": "mr",
+    "domain": "Physics",
+    "text": "विद्युत प्रभाराच्या प्रवाहाच्या दराला विद्युत धारा असे म्हणतात.",
+    "duration_s": 4.6,
+    "pitch": 120.0,
+    "file": "eval\\audio\\clip_07.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_08",
+    "language": "mr",
+    "domain": "General Academics",
+    "text": "हा प्रश्न परीक्षेत नक्की विचारले जाईल, त्यामुळे सर्वांनी लक्ष द्या.",
+    "duration_s": 4.9,
+    "pitch": 140.0,
+    "file": "eval\\audio\\clip_08.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_09",
+    "language": "en-IN",
+    "domain": "Computer Science",
+    "text": "The deadline for submitting the machine learning assignment is next Monday at five pm.",
+    "duration_s": 5.3,
+    "pitch": 135.0,
+    "file": "eval\\audio\\clip_09.wav",
+    "sample_rate": 16000
+  },
+  {
+    "id": "clip_10",
+    "language": "hinglish",
+    "domain": "Computer Science",
+    "text": "Binary search tree me searching ki time complexity order of log n hoti hai.",
+    "duration_s": 5.1,
+    "pitch": 150.0,
+    "file": "eval\\audio\\clip_10.wav",
+    "sample_rate": 16000
+  }
+]
