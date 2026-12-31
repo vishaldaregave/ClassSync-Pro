@@ -42,6 +42,7 @@ PUBLIC_ROUTES = {
 
 # Known admin-only routes (strictly require admin role or global token)
 ADMIN_ROUTES = {
+    ("GET", "/api/ai/health"),
     ("GET", "/api/voices"),
     ("GET", "/api/voiceprints"),
     ("POST", "/api/voiceprints"),

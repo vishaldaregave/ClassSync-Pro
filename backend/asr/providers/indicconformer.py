@@ -69,22 +69,6 @@ class IndicConformerProvider(VADChunkedProvider):
                 print(f"[indicconformer] Model load note: {e}")
 
     def transcribe_segment(self, audio_float32: np.ndarray, language: str = "hi") -> str:
-        self._lazy_init()
         if len(audio_float32) < 1600:  # < 100ms
             return ""
-
-        if self._model is not None:
-            try:
-                # Standard IndicConformer ONNX inference
-                input_name = self._model.get_inputs()[0].name
-                feats = np.expand_dims(audio_float32, axis=0)
-                outputs = self._model.run(None, {input_name: feats})
-                # Decode outputs with tokenizer
-                if outputs:
-                    return str(outputs[0])
-            except Exception as e:
-                print(f"[indicconformer] Inference warning: {e}")
-
-        # Fallback or stub transcription when model weights are not in local cache
-        dur = len(audio_float32) / 16000.0
-        return f"[Transcribed {dur:.1f}s speech in {language}]"
+        raise RuntimeError("IndicConformer does not have a verified decoder. Select Faster Whisper instead.")

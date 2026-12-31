@@ -100,6 +100,7 @@ export interface CaptionLine {
   speaker_id: number;
   text: string;
   kind: 'key' | 'define' | null;
+  highlight_spans?: { start: number; end: number; text: string; reason: string }[];
   reasons: string[];
   new_para: boolean;
   aiFixed?: boolean;   // Modified by AI real-time correction
@@ -198,6 +199,37 @@ const SILENT_LOOP =
 
 const TARGET_SR = 16000;
 
+let _captureWorkletUrl: string | null = null;
+function captureWorkletUrl(): string {
+  if (_captureWorkletUrl) return _captureWorkletUrl;
+  const code = `
+function softClip(x){ const a=Math.abs(x); if(a<=0.7) return x; return Math.sign(x)*(0.7+0.3*Math.tanh((a-0.7)/0.3)); }
+class DsCapture extends AudioWorkletProcessor {
+  constructor(o){ super(); const p=(o&&o.processorOptions)||{}; this.ratio=sampleRate/(p.targetSr||16000); this.frac=0; this.buf=[]; }
+  process(inputs){
+    const ch = inputs[0] && inputs[0][0];
+    if(!ch) return true;
+    let pos=this.frac;
+    for(; pos<ch.length; pos+=this.ratio){
+      const i0=Math.floor(pos), f=pos-i0;
+      const nx=(i0+1<ch.length)?ch[i0+1]:ch[i0];
+      const s=softClip(ch[i0]*(1-f)+nx*f);
+      this.buf.push(Math.round(s*32767));
+    }
+    this.frac=pos-ch.length;
+    if(this.buf.length>=1024){
+      const pcm=new Int16Array(this.buf); this.buf.length=0;
+      this.port.postMessage(pcm.buffer,[pcm.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('ds-capture', DsCapture);
+`;
+  _captureWorkletUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+  return _captureWorkletUrl;
+}
+
 export function useLiveCaption() {
   const [connected, setConnected] = useState(false);
   const [authFailed, setAuthFailed] = useState(false);
@@ -245,12 +277,17 @@ export function useLiveCaption() {
   const wsRef = useRef<WebSocket | null>(null);
   const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aliveRef = useRef(true);
-  const micRef = useRef<{ ctx: AudioContext; stream: MediaStream; node: ScriptProcessorNode } | null>(null);
+  const micRef = useRef<{ ctx: AudioContext; stream: MediaStream; node: AudioNode } | null>(null);
   // Phones/tablets suspend the AudioContext when the page goes to the background or the screen locks:
   // the socket stays open, so the UI would claim it is still recording while no audio is captured at all.
   // Track when audio last actually flowed and surface a stall.
   const lastAudioRef = useRef(0);
+  const lastNonZeroAudioRef = useRef(0);
+  const micStartedAtRef = useRef(0);
   const [audioStalled, setAudioStalled] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
+  const [micSilent, setMicSilent] = useState(false);
+  const [localLevel, setLocalLevel] = useState(0);
   // A silent looping track: while it plays the OS treats this page as an active media session, which keeps
   // it alive in the background far longer (and puts it in the lock-screen controls). It cannot defeat iOS's
   // rule that only native apps capture audio with the screen locked, but it covers app-switching.
@@ -298,39 +335,45 @@ export function useLiveCaption() {
     micRef.current = null;
     gainNodeRef.current = null;
     setMicActive(false);
+    setAudioStalled(false);
+    setMicMuted(false);
+    setMicSilent(false);
+    setLocalLevel(0);
   }, []);
 
   // Wire a MediaStream (mic or system audio) into the downsample → WS streaming pipeline.
-  const pipeStream = useCallback((stream: MediaStream) => {
+  const pipeStream = useCallback(async (stream: MediaStream) => {
+    stopMic();
+    const track = stream.getAudioTracks()[0];
+    if (track) {
+      setMicMuted(track.muted);
+      track.addEventListener('mute', () => setMicMuted(true));
+      track.addEventListener('unmute', () => {
+        setMicMuted(false);
+        lastNonZeroAudioRef.current = Date.now();
+      });
+    }
     const Ctx: typeof AudioContext =
       window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new Ctx({ sampleRate: TARGET_SR });
+    // Context created after `await getUserMedia` may start suspended on some browsers -> resume immediately.
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch { /* ignore */ }
+    }
     const src = ctx.createMediaStreamSource(stream);
-    // Use ScriptProcessor instead of AudioWorklet: the work is light (downsample + convert to Int16),
-    // but compatibility is far better, no fuss on iOS Safari.
-    const node = ctx.createScriptProcessor(4096, 1, 1);
-    const ratio = ctx.sampleRate / TARGET_SR;
-
-    node.onaudioprocess = (e) => {
-      lastAudioRef.current = Date.now();
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      const input = e.inputBuffer.getChannelData(0);
-      const outLen = Math.floor(input.length / ratio);
-      const pcm = new Int16Array(outLen);
-      for (let i = 0; i < outLen; i++) {
-        // Linear-interpolation downsampling, good enough; the audio-quality bottleneck is the phone mic, not this
-        const pos = i * ratio;
-        const i0 = Math.floor(pos);
-        const frac = pos - i0;
-        const s = input[i0] * (1 - frac) + (input[i0 + 1] ?? input[i0]) * frac;
-        pcm[i] = softClip(s) * 32767;
-      }
-      ws.send(pcm.buffer);
-    };
-    // Pickup gain: amplify the mic before downsampling (src → gain → limiter → processor). Live-adjustable.
-    // The limiter is what makes high gain usable: it rounds off the peaks instead of letting them square
-    // off against the ±1 ceiling, so a distant lecturer can be lifted without turning the loud parts to mush.
+    // Monitor pre-gain raw signal so OS/hardware-muted mics (tiny digital noise amplified by 24x gain)
+    // still register as silent rather than resetting the silence watchdog.
+    const rawAnalyser = ctx.createAnalyser();
+    rawAnalyser.fftSize = 1024;
+    src.connect(rawAnalyser);
+    const rawBuf = new Float32Array(rawAnalyser.fftSize);
+    let lastRawCheck = 0;
+    let rawSignalActive = false;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 7600;
+    src.connect(lp);
+    // Pickup gain: amplify the mic before downsampling (src -> lp -> gain -> limiter -> makeup -> processor).
     const gainNode = ctx.createGain();
     gainNode.gain.value = gainRef.current;
     gainNodeRef.current = gainNode;
@@ -340,16 +383,64 @@ export function useLiveCaption() {
     limiter.ratio.value = 20;
     limiter.attack.value = 0.003;
     limiter.release.value = 0.15;
-    // DynamicsCompressorNode only ever attenuates, so without makeup the chain would end up quieter than
-    // before. The makeup puts the compressed signal back against the ceiling -- that, not the raw gain, is
-    // what actually makes a distant lecturer louder (raw gain alone just hits the ±1 ceiling and clips).
-    // These numbers were swept against the real node in a browser, not modelled: they are the loudest
-    // combination that still leaves ~0% of samples flat-topped at near, medium and far speaking distance.
     const makeup = ctx.createGain();
     makeup.gain.value = 2;
-    src.connect(gainNode);
+    lp.connect(gainNode);
     gainNode.connect(limiter);
     limiter.connect(makeup);
+    const forwardPcm = (buf: ArrayBuffer) => {
+      const now = Date.now();
+      lastAudioRef.current = now;
+      if (now - lastRawCheck >= 100) {
+        lastRawCheck = now;
+        rawAnalyser.getFloatTimeDomainData(rawBuf);
+        let rawMax = 0;
+        for (let i = 0; i < rawBuf.length; i++) {
+          const a = Math.abs(rawBuf[i]);
+          if (a > rawMax) rawMax = a;
+        }
+        rawSignalActive = rawMax > 0.0015;
+        if (rawSignalActive) {
+          lastNonZeroAudioRef.current = now;
+          setMicSilent(false);
+        }
+      }
+      const arr = new Int16Array(buf);
+      let maxAbs = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const a = Math.abs(arr[i]);
+        if (a > maxAbs) maxAbs = a;
+      }
+      setLocalLevel(rawSignalActive ? maxAbs / 32768 : 0);
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && buf.byteLength > 0) ws.send(buf);
+    };
+    let node: AudioNode;
+    try {
+      await ctx.audioWorklet.addModule(captureWorkletUrl());
+      const wnode = new AudioWorkletNode(ctx, 'ds-capture', { processorOptions: { targetSr: TARGET_SR } });
+      wnode.port.onmessage = (e) => forwardPcm(e.data as ArrayBuffer);
+      node = wnode;
+    } catch {
+      const spBuf = ctx.sampleRate <= 24000 ? 1024 : 2048;
+      const sp = ctx.createScriptProcessor(spBuf, 1, 1);
+      const ratio = ctx.sampleRate / TARGET_SR;
+      sp.onaudioprocess = (e) => {
+        const input = e.inputBuffer.getChannelData(0);
+        const outLen = Math.floor(input.length / ratio);
+        if (outLen <= 0) return;
+        const pcm = new Int16Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          const pos = i * ratio;
+          const i0 = Math.floor(pos);
+          const frac = pos - i0;
+          const s = input[i0] * (1 - frac) + (input[i0 + 1] ?? input[i0]) * frac;
+          pcm[i] = Math.round(softClip(s) * 32767);
+        }
+        forwardPcm(pcm.buffer);
+      };
+      node = sp;
+    }
     makeup.connect(node);
     // Don't connect to the speakers (would cause feedback), but some browsers won't run without a destination, so connect a muted gain
     const mute = ctx.createGain();
@@ -358,19 +449,28 @@ export function useLiveCaption() {
     mute.connect(ctx.destination);
 
     micRef.current = { ctx, stream, node };
-    lastAudioRef.current = Date.now();
+    const now = Date.now();
+    lastAudioRef.current = now;
+    lastNonZeroAudioRef.current = now;
+    micStartedAtRef.current = now;
     setAudioStalled(false);
+    setMicSilent(false);
     setMicActive(true);
-  }, []);
+  }, [stopMic]);
 
   const startMic = useCallback(async () => {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Microphone access is not available in this browser. Please ensure the page is accessed via HTTPS.');
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    });
-    pipeStream(stream);
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    await pipeStream(stream);
   }, [pipeStream]);
 
   /* ---------- This device's "system audio" (online classes/playing audio): capture audio via screen sharing ---------- */
@@ -412,7 +512,7 @@ export function useLiveCaption() {
     };
     audioTracks[0].addEventListener('ended', onShareEnded);
     stream.getVideoTracks().forEach((tk) => tk.addEventListener('ended', onShareEnded));
-    pipeStream(stream);
+    await pipeStream(stream);
   }, [pipeStream, stopMic]);
 
   /* ---------- Keep screen awake (prevent lock-screen from interrupting recording) ---------- */
@@ -535,6 +635,7 @@ export function useLiveCaption() {
           setPaused(false);
           setLines([]);
           setPartial('');
+          setStatus(EMPTY_STATUS);
           setLastDir((m.dir as string) || '');
           setLiveSid((m.sid as string) || '');
           liveSidRef.current = (m.sid as string) || '';
@@ -662,15 +763,21 @@ export function useLiveCaption() {
   // Watch that audio is actually flowing. Phones suspend capture in the background even though the socket
   // stays open, which would otherwise look exactly like a healthy recording.
   useEffect(() => {
-    if (!running) { setAudioStalled(false); return; }
+    if (!running || paused) { setAudioStalled(false); setMicSilent(false); return; }
     let reopening = false;
     const id = window.setInterval(() => {
       const mic = micRef.current;
       if (!mic) return;                                   // recording the machine's own input, not a browser mic
-      const gap = Date.now() - lastAudioRef.current;
+      const now = Date.now();
+      const gap = now - lastAudioRef.current;
       const suspended = mic.ctx.state !== 'running';
       if (suspended) void mic.ctx.resume().catch(() => {});
       setAudioStalled(gap > 4000 || suspended);
+      const track = mic.stream.getAudioTracks()[0];
+      if (track) setMicMuted(track.muted);
+      if (now - micStartedAtRef.current > 3500 && now - lastNonZeroAudioRef.current > 3500) {
+        setMicSilent(true);
+      }
       // Resuming the context is not always enough: a tab left in the background long enough has its mic
       // track ended outright, and then nothing brings the audio back on its own -- the class looks like it
       // is recording while nothing is captured. Once the page is visible again, reopen the mic.
@@ -685,7 +792,7 @@ export function useLiveCaption() {
       }
     }, 1500);
     return () => window.clearInterval(id);
-  }, [running, startMic, stopMic]);
+  }, [running, paused, startMic, stopMic]);
 
   const start = useCallback(
     async (opts: StartOptions = {}) => {
@@ -693,6 +800,7 @@ export function useLiveCaption() {
       setError('');
       setLines([]);        // Clear immediately, don't keep showing the previous class's captions during "starting…"
       setPartial('');
+      setStatus(EMPTY_STATUS);
       const useBrowserMic = opts.device === 'browser';
       const useBrowserSystem = opts.device === 'browser-system';
       try {
@@ -807,6 +915,7 @@ export function useLiveCaption() {
     connected, authFailed, running, paused, starting, micActive, deepseekReady,
     devices, defaultDevice, lines, partial, status, notice, error, lastDir, liveSid, reclustered,
     gain, setGain,
-    start, stop, setPaused: setPausedCmd, mark, rename, summarize, audioStalled, micLost, reopenMic,
+    start, stop, setPaused: setPausedCmd, mark, rename, summarize,
+    audioStalled, micLost, micMuted, micSilent, localLevel, reopenMic,
   };
 }

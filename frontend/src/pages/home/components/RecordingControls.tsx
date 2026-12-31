@@ -35,6 +35,9 @@ interface RecordingControlsProps {
   audioStalled?: boolean;
   /** recording through the browser mic, but the mic isn't open (e.g. after a reload in the background) */
   micLost?: boolean;
+  micMuted?: boolean;
+  micSilent?: boolean;
+  localLevel?: number;
   onReopenMic?: () => void;
   gain: number;
   onGainChange: (v: number) => void;
@@ -90,6 +93,9 @@ export default function RecordingControls({
   micActive,
   audioStalled,
   micLost,
+  micMuted,
+  micSilent,
+  localLevel = 0,
   onReopenMic,
   gain,
   onGainChange,
@@ -176,7 +182,7 @@ export default function RecordingControls({
   }, [uiStatus, onStatusChange]);
 
   const backlogWarn = status.backlog > 3;
-  const levelPct = useMemo(() => Math.min(100, status.level * 180), [status.level]);
+  const levelPct = useMemo(() => Math.min(100, Math.max(status.level, localLevel) * 180), [status.level, localLevel]);
 
   const [tokenInput, setTokenInput] = useState('');
 
@@ -518,6 +524,25 @@ export default function RecordingControls({
           <span className="flex items-center gap-1.5">
             <i className="ri-error-warning-line"></i>
             {t('audio_capture_suspended_page_backgrounded_sc')}
+          </span>
+          {onReopenMic && (
+            <button
+              onClick={onReopenMic}
+              className="px-2.5 py-1 bg-amber-500 text-white rounded text-[11px] font-medium hover:bg-amber-600 transition-colors cursor-pointer"
+            >
+              {t('resume_mic')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {uiStatus === 'recording' && !audioStalled && (micMuted || micSilent) && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border-t border-amber-200 dark:border-amber-900/60 px-4 py-2 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between">
+          <span className="flex items-center gap-1.5">
+            <i className="ri-mic-off-line"></i>
+            {micMuted
+              ? 'Your microphone is muted by the system or browser. Unmute your microphone to capture voice.'
+              : 'No voice signal detected from your microphone (0% input level). Check that your system/hardware microphone is unmuted.'}
           </span>
           {onReopenMic && (
             <button

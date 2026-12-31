@@ -18,7 +18,7 @@ if (-not (Test-Path $py)) { throw "Python executable not found: $py" }
 & $py -c "import faster_whisper, onnxruntime, soundfile, scipy, numpy; print('  Core dependencies OK')"
 
 Step 2 'Install audio capture & service dependencies'
-& $py -m pip install --quiet --disable-pip-version-check sounddevice soundcard aiohttp pillow comtypes sherpa-onnx
+& $py -m pip install --quiet --disable-pip-version-check sounddevice soundcard aiohttp python-dotenv pillow comtypes sherpa-onnx
 if ($LASTEXITCODE -ne 0) { throw 'pip installation failed' }
 Write-Host '  sounddevice / soundcard / aiohttp / pillow / comtypes / sherpa-onnx OK'
 Write-Host '  (FunASR backend optional: pip install funasr)' -ForegroundColor DarkGray

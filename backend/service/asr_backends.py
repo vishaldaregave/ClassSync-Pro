@@ -8,12 +8,29 @@ models (IndicConformer, Sarvam, Bhashini, Deepgram) and local engines
 import os
 import re
 import sys
+import threading
 import time
+import logging
+import subprocess
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BACKEND_ROOT = os.path.normpath(os.path.join(HERE, ".."))
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
+
+_WHISPER_CACHE = {}
+_WHISPER_INFER_LOCKS = {}
+_WHISPER_CACHE_LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
+
+
+def cuda_driver_available():
+    try:
+        return subprocess.run(["nvidia-smi", "-L"], check=False, timeout=2,
+                              capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _p(path):
@@ -66,6 +83,8 @@ class ProviderBackend(Backend):
         self.provider = asr.get_provider(provider_name, {"asr": cfg})
 
     def load(self):
+        if self.provider_name == "indicconformer":
+            raise RuntimeError("IndicConformer does not have a verified decoder. Select Faster Whisper instead.")
         return 0.05
 
     def transcribe(self, audio, with_prompt=True):
@@ -79,29 +98,88 @@ class WhisperBackend(Backend):
     supports_prompt = True
 
     def load(self):
+        import ctranslate2
         from faster_whisper import WhisperModel
+        wcfg = self.cfg.get("whisper") or {}
+        model_name = self.cfg.get("model") or wcfg.get("model", "small")
+        cpu_compute_type = self.cfg.get("compute_type") or wcfg.get("compute_type", "int8")
+        cpu_threads = int(self.cfg.get("cpu_threads") or wcfg.get("cpu_threads", 8))
+        local_only = self.cfg.get("local_files_only", True)
+        requested = self.cfg.get("device", wcfg.get("device", "auto"))
+        if requested not in {"auto", "cpu", "cuda"}:
+            raise ValueError("Whisper device must be auto, cpu, or cuda")
+        candidates = []
+        self.device_warning = None
+        if requested != "cpu" and cuda_driver_available():
+            try:
+                if ctranslate2.get_cuda_device_count() > 0:
+                    supported = ctranslate2.get_supported_compute_types("cuda")
+                    mode = next((mode for mode in ("int8_float16", "float16") if mode in supported), None)
+                    if mode:
+                        candidates.append(("cuda", mode))
+            except (RuntimeError, OSError) as exc:
+                self.device_warning = f"CUDA probe failed ({type(exc).__name__}); using CPU"
+        if requested == "cuda" and not candidates and not self.device_warning:
+            self.device_warning = "CUDA is unavailable; using CPU"
+        candidates.append(("cpu", cpu_compute_type))
         t0 = time.time()
-        self.model = WhisperModel(
-            self.cfg.get("model", "small"), device="cpu",
-            compute_type=self.cfg.get("compute_type", "int8"),
-            cpu_threads=self.cfg.get("cpu_threads", 6),
-        )
+        with _WHISPER_CACHE_LOCK:
+            for device, compute_type in candidates:
+                key = (model_name, device, compute_type, cpu_threads, local_only)
+                cached = _WHISPER_CACHE.get(key)
+                if cached is None:
+                    try:
+                        cached = WhisperModel(model_name, device=device, compute_type=compute_type,
+                                              cpu_threads=cpu_threads, local_files_only=local_only)
+                        if device == "cuda":
+                            segments, _ = cached.transcribe(np.zeros(32000, dtype=np.float32),
+                                                            language="en", beam_size=1, max_new_tokens=8)
+                            list(segments)
+                    except Exception as exc:
+                        if device == "cpu":
+                            raise RuntimeError("Whisper could not load on the CPU. Run local AI setup and preflight.") from exc
+                        self.device_warning = f"CUDA decoding probe failed ({type(exc).__name__}); trying CPU fallback"
+                        _LOG.warning(self.device_warning)
+                        del cached
+                        continue
+                    _WHISPER_CACHE[key] = cached
+                    _WHISPER_INFER_LOCKS[key] = threading.Lock()
+                self.model = cached
+                self._infer_lock = _WHISPER_INFER_LOCKS[key]
+                self.device = device
+                self.compute_type = compute_type
+                break
         return time.time() - t0
 
-    def transcribe(self, audio, with_prompt=True):
+    def transcribe(self, audio, with_prompt=True, beam_size=None):
+        if len(audio) < 1600 or not np.any(audio):
+            return ""
         dur = len(audio) / 16000.0
         kw = {
             "hotwords": self.cfg.get("hotwords") or None,
             "max_new_tokens": int(dur * self.cfg.get("max_tokens_per_second", 14)) + 16,
             "without_timestamps": True,
+            "temperature": 0.0,
+            "no_speech_threshold": 0.6,
+            "compression_ratio_threshold": 2.4,
         }
         if with_prompt and self.cfg.get("prompt"):
             kw["initial_prompt"] = self.cfg["prompt"]
         lang = normalize_whisper_lang(self.cfg.get("language", "en"))
-        segs, _ = self.model.transcribe(
-            audio, language=lang, beam_size=self.cfg.get("beam_size", 1),
-            condition_on_previous_text=False, vad_filter=False, **kw)
-        return "".join(s.text for s in segs)
+        bs = int(beam_size if beam_size is not None else self.cfg.get("beam_size", 2))
+        lock = getattr(self, "_infer_lock", None)
+        if lock is not None:
+            with lock:
+                segs, _ = self.model.transcribe(
+                    audio, language=lang, beam_size=bs,
+                    condition_on_previous_text=False, vad_filter=False, **kw)
+                segs = list(segs)
+        else:
+            segs, _ = self.model.transcribe(
+                audio, language=lang, beam_size=bs,
+                condition_on_previous_text=False, vad_filter=False, **kw)
+            segs = list(segs)
+        return " ".join(s.text.strip() for s in segs if s.text and s.text.strip())
 
 
 # ------------------------------------------------------------ sensevoice
@@ -240,7 +318,7 @@ BACKENDS = {
 
 def make_backend(cfg):
     a = cfg["asr"] if "asr" in cfg else cfg
-    name = (a.get("backend") or "indicconformer").lower()
+    name = (a.get("backend") or "whisper").lower()
     if name not in BACKENDS:
         # Check if registered in asr.REGISTRY
         import asr

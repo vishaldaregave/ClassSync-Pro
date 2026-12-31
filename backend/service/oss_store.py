@@ -19,6 +19,8 @@ KEY_PREFIX = "records/"
 
 def _get_bucket():
     global _bucket, _tried
+    if os.environ.get("STORAGE_BACKEND", "oss").strip().lower() != "oss":
+        return None
     if _bucket is not None or _tried:
         return _bucket
     with _lock:

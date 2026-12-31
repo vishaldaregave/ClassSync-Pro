@@ -115,6 +115,7 @@ export interface TranscriptLine {
   speaker_id: number;
   text: string;
   kind: 'key' | 'define' | null;
+  highlight_spans?: { start: number; end: number; text: string; reason: string }[];
   new_para: boolean;
   edited?: boolean;
   /** Translated subtitle for a sentence (shown underneath) */

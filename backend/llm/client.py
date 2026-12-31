@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import time
+from urllib.parse import urlparse
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -85,45 +87,93 @@ def loads_forgiving(text: str) -> Any:
     return {}
 
 
+class _LocalRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise PermissionError("The LLM redirect is disabled by the cross-border transfer policy.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class LLMClient:
     def __init__(self, cfg: Optional[Dict[str, Any]] = None):
         cfg = cfg or {}
         llm_cfg = cfg.get("llm") or cfg.get("deepseek") or {}
+        provider = (os.environ.get("LLM_PROVIDER") or llm_cfg.get("provider") or "ollama").strip().lower()
+        self.provider = "ollama" if provider == "local" else provider
+        self._availability = None
+        self.allow_cross_border = cfg.get("privacy", {}).get("allow_cross_border", False)
 
-        # Default to self-hosted OpenAI-compatible endpoint (e.g. Ollama or local vLLM)
-        self.base_url = (
-            os.environ.get("LLM_BASE_URL")
-            or llm_cfg.get("base_url")
-            or "http://localhost:11434/v1"
-        ).rstrip("/")
-
-        self.api_key = (
-            os.environ.get("LLM_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or llm_cfg.get("api_key")
-            or ""
-        )
-
-        self.model = (
-            os.environ.get("LLM_MODEL")
-            or llm_cfg.get("model")
-            or "qwen2.5:7b"
-        )
+        if provider == "gemini":
+            self.base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+            self.api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("LLM_API_KEY") or ""
+            self.model = os.environ.get("LLM_MODEL") or "gemini-2.5-flash"
+        else:
+            self.base_url = (
+                os.environ.get("LLM_BASE_URL") or llm_cfg.get("base_url") or "http://localhost:11434/v1"
+            ).rstrip("/")
+            self.api_key = (
+                os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or llm_cfg.get("api_key") or ""
+            )
+            self.model = os.environ.get("LLM_MODEL") or llm_cfg.get("model") or "qwen2.5:3b"
+            if self.provider == "ollama" and self.is_local:
+                self.api_key = ""
 
         self.timeout = int(llm_cfg.get("timeout_s", 120))
         self.max_input_chars = int(llm_cfg.get("max_input_chars", 60000))
 
     @property
     def is_local(self) -> bool:
-        low = self.base_url.lower()
-        return "localhost" in low or "127.0.0.1" in low or "::1" in low
+        return urlparse(self.base_url).hostname in {"localhost", "127.0.0.1", "::1"}
+
+    @property
+    def unavailable_reason(self) -> str:
+        if self.provider == "ollama":
+            if not self.is_local:
+                return "Ollama requires a loopback endpoint. Configure a remote provider explicitly."
+            if not self._local_model_available():
+                return f"Local Ollama or model {self.model} is unavailable. Start Ollama and verify the model with preflight."
+        if self.is_local:
+            return ""
+        if not self.allow_cross_border:
+            return "The remote LLM is disabled by the cross-border transfer policy."
+        if not self.api_key:
+            return "The configured LLM API key is missing."
+        return ""
+
+    def _local_model_available(self) -> bool:
+        now = time.monotonic()
+        if self._availability and now - self._availability[0] < 5:
+            return self._availability[1]
+        available = False
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalRedirectHandler())
+        try:
+            with opener.open(f"{self.base_url}/models", timeout=0.35) as response:
+                models = json.load(response).get("data", [])
+            available = any(model.get("id") == self.model for model in models)
+        except (OSError, ValueError, AttributeError):
+            pass
+        self._availability = (now, available)
+        return available
 
     @property
     def ready(self) -> bool:
-        # Local endpoints do not require an API key
-        if self.is_local:
+        return not self.unavailable_reason
+
+    def is_reachable(self, timeout: float = 0.35) -> bool:
+        if not self.ready:
+            return False
+        if self.provider == "ollama":
             return True
-        return bool(self.api_key)
+        if not self.is_local:
+            return True
+        try:
+            u = urlparse(self.base_url)
+            host = u.hostname or "127.0.0.1"
+            port = u.port or (443 if u.scheme == "https" else 80)
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
 
     def _should_retry_http_code(self, status_code: int) -> bool:
         """Retry ONLY on 429 (rate limit) and 5xx (server errors)."""
@@ -137,6 +187,8 @@ class LLMClient:
         temperature: float = 0.2,
     ) -> Any:
         """Execute chat completion and return parsed forgiving JSON or response string."""
+        if not self.ready:
+            raise PermissionError(self.unavailable_reason)
         url = f"{self.base_url}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -153,7 +205,10 @@ class LLMClient:
 
         data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data_bytes, headers=headers)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        handlers = [urllib.request.ProxyHandler({})]
+        if not self.allow_cross_border or self.provider == "ollama":
+            handlers.append(_LocalRedirectHandler())
+        opener = urllib.request.build_opener(*handlers)
 
         last_err: Optional[Exception] = None
         delay = 1.0

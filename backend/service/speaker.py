@@ -134,9 +134,13 @@ class SpeakerID:
         s = self.ex.create_stream()
         s.accept_waveform(SR, np.ascontiguousarray(audio, dtype=np.float32))
         s.input_finished()
+        if not self.ex.is_ready(s):
+            raise ValueError("Not enough audio for a speaker embedding")
         e = np.array(self.ex.compute(s), dtype=np.float32)
         n = np.linalg.norm(e)
-        return e / n if n > 0 else e
+        if not np.isfinite(n) or n <= 0:
+            raise ValueError("Invalid speaker embedding")
+        return e / n
 
     # ---- online clustering ----
     def identify(self, audio):
@@ -163,15 +167,14 @@ class SpeakerID:
         best = int(np.argmax(sims))
         score = float(sims[best])
 
-        if score < self.threshold and dur < self.new_speaker_min_s and len(self.centroids) < self.max_speakers:
+        if score < self.threshold and (dur < self.new_speaker_min_s or len(self.centroids) >= self.max_speakers):
             # too short to be trusted as a new person: attach it to the nearest voice, and leave that
             # centroid untouched so a doubtful sentence cannot drag a good speaker model around
             self.last_id = best
             self._collapse()
             return self.last_id, score
 
-        if score >= self.threshold or len(self.centroids) >= self.max_speakers:
-            # when the speaker count is maxed out, still assign to the closest one instead of growing forever
+        if score >= self.threshold:
             self._update(best, emb, dur)
             self.last_id = best
         else:

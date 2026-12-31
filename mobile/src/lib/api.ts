@@ -10,10 +10,14 @@ function getStoredServerUrl(): string {
 
 // Backend URL:
 //  · Web version is deployed same-origin as the backend (https://localhost:5901/m) -> use current page origin.
-//  · Native app (bundled into Capacitor, origin is capacitor://localhost) / local dev -> use local or configured backend URL.
+//  · Native app (bundled into Capacitor, origin is capacitor://localhost or https://localhost) / local dev -> use local or configured backend URL.
 const BACKEND = 'https://localhost:5901';
 function defaultOrigin(): string {
   if (typeof window === 'undefined') return BACKEND;
+  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  if (cap?.isNativePlatform?.()) {
+    return BACKEND;
+  }
   const o = window.location.origin;
   if (/^https?:\/\//.test(o)) {
     // If running under dev server (ports 3000, 3001, 5173), return '' so Vite proxy forwards requests

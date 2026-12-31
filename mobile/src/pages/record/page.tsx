@@ -1,8 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useLiveCaption } from '@/hooks/useLiveCaption';
+import { useLiveCaption, type CaptionLine } from '@/hooks/useLiveCaption';
 import { getAiDefault } from '@/lib/settings';
 import { TRANS_LANGS, type TransLang } from '@/lib/translateLangs';
+
+function highlightedText(line: CaptionLine) {
+  const chars = Array.from(line.text);
+  let offset = 0;
+  const fragments = [];
+  for (const span of line.highlight_spans ?? []) {
+    if (span.start < offset || span.end <= span.start || chars.slice(span.start, span.end).join('') !== span.text) continue;
+    fragments.push(chars.slice(offset, span.start).join(''), <mark key={span.start} className="bg-amber-100 text-slate-950 underline">{span.text}</mark>);
+    offset = span.end;
+  }
+  return [...fragments, chars.slice(offset).join('')];
+}
 
 // Default subject tags from the national syllabus (ticked to give AI subject context for correction/translation)
 const NATIONAL_TAGS = [
@@ -89,6 +101,7 @@ export default function RecordPage() {
 
   /* ---------------- Recording ---------------- */
   if (live.running || live.starting) {
+    const levelPct = Math.min(100, Math.round(Math.max(live.localLevel, live.status.level) * 180));
     return (
       <div className="flex flex-col h-full min-h-full bg-background-100">
         <div className="px-5 pt-6 pb-3">
@@ -98,8 +111,29 @@ export default function RecordPage() {
               <span className="text-sm font-semibold text-foreground-900">{live.starting ? 'Starting microphone...' : 'Recording...'}</span>
               <span className="text-sm text-foreground-400 font-mono">{fmtTime(live.status.elapsed)}</span>
             </div>
-            <span className="text-xs text-foreground-400">{live.status.lines} lines</span>
+            <div className="flex items-center gap-2.5">
+              <div className="w-16 h-1.5 bg-background-200 rounded-full overflow-hidden" title="Microphone input level">
+                <div className="h-full bg-accent-500 transition-all duration-100" style={{ width: `${levelPct}%` }}></div>
+              </div>
+              <span className="text-xs text-foreground-400">{live.status.lines} lines</span>
+            </div>
           </div>
+          {(live.audioStalled || live.micMuted || live.micSilent) && (
+            <div className="mt-2.5 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5">
+                <i className="ri-mic-off-line text-sm"></i>
+                {live.audioStalled
+                  ? 'Audio capture paused by system. Tap Resume Mic.'
+                  : live.micMuted
+                    ? 'Microphone is muted at the system/hardware level.'
+                    : 'No voice signal detected — check that your device or host microphone is unmuted.'}
+              </span>
+              <button onClick={() => live.reopenMic()}
+                className="px-2 py-1 bg-amber-500 text-white rounded text-[11px] font-medium whitespace-nowrap">
+                Resume Mic
+              </button>
+            </div>
+          )}
           {live.status.speakers.length > 0 && (
             <div className="flex items-center gap-1.5 flex-wrap mt-3">
               <span className="text-xs text-foreground-400 mr-1"><i className="ri-user-voice-line text-accent-500"></i> Speakers</span>
@@ -115,13 +149,15 @@ export default function RecordPage() {
 
         <div ref={boxRef} className="flex-1 overflow-y-auto px-5 pb-4 space-y-3">
           {live.lines.length === 0 && !live.partial && (
-            <p className="text-sm text-foreground-400 italic mt-6">Microphone active, waiting for speech...</p>
+            <p className="text-sm text-foreground-400 italic mt-6">
+              {live.status.backlog > 0 ? 'Speech detected, transcribing...' : 'Microphone active, waiting for speech...'}
+            </p>
           )}
           {live.lines.map((l) => (
             <div key={l.id} className={l.new_para ? 'pt-1' : ''}>
               <span className="text-[11px] text-foreground-400 font-mono mr-2">{l.ts}</span>
               <span className="text-xs font-medium text-accent-600 mr-2">{l.speaker}</span>
-              <span className={`text-sm leading-relaxed text-foreground-800 ${l.kind === 'key' ? 'bg-yellow-200/60 px-0.5 rounded' : l.kind === 'define' ? 'bg-green-200/60 px-0.5 rounded' : ''}`}>{l.text}</span>
+              <span className={`text-sm leading-relaxed text-foreground-800 ${l.highlight_spans?.length ? '' : l.kind === 'key' ? 'bg-yellow-200/60 px-0.5 rounded' : l.kind === 'define' ? 'bg-green-200/60 px-0.5 rounded' : ''}`}>{highlightedText(l)}</span>
               {l.translation && (
                 <div className="mt-1 flex items-start gap-1.5 text-[13px] text-sky-700 bg-sky-50 border-l-2 border-sky-300 rounded-r px-2 py-1">
                   <i className="ri-translate-2 text-sky-400 mt-0.5"></i><span>{l.translation}</span>

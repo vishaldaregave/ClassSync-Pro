@@ -33,6 +33,7 @@ export interface CaptionLine {
   speaker_id: number;
   text: string;
   kind: 'key' | 'define' | null;
+  highlight_spans?: { start: number; end: number; text: string; reason: string }[];
   new_para: boolean;
   aiFixed?: boolean;
   translation?: string;
@@ -77,6 +78,12 @@ export interface StartOptions {
   appendSid?: string | null;
 }
 
+function softClip(x: number): number {
+  const a = Math.abs(x);
+  if (a <= 0.7) return x;
+  return Math.sign(x) * (0.7 + 0.3 * Math.tanh((a - 0.7) / 0.3));
+}
+
 const SENS: Record<string, { threshold: number; exit_threshold: number; min_speech_ms: number }> = {
   std: { threshold: 0.5, exit_threshold: 0.35, min_speech_ms: 250 },
   high: { threshold: 0.35, exit_threshold: 0.22, min_speech_ms: 180 },
@@ -87,26 +94,28 @@ const EMPTY_STATUS: LiveStatus = { elapsed: 0, level: 0, backlog: 0, rtf: 0, lin
 const TARGET_SR = 16000;
 
 // AudioWorklet capture processor: downsamples to 16k mono Int16 on the realtime audio thread and posts
-// ~64ms chunks to the main thread. On iOS this avoids the dropped buffers + latency that ScriptProcessor
+// ~64ms chunks to the main thread. On iOS/Android this avoids the dropped buffers + latency that ScriptProcessor
 // (main-thread, throttled under UI load) suffers from. Built once as a Blob module URL.
 let _captureWorkletUrl: string | null = null;
 function captureWorkletUrl(): string {
   if (_captureWorkletUrl) return _captureWorkletUrl;
   const code = `
+function softClip(x){ const a=Math.abs(x); if(a<=0.7) return x; return Math.sign(x)*(0.7+0.3*Math.tanh((a-0.7)/0.3)); }
 class DsCapture extends AudioWorkletProcessor {
   constructor(o){ super(); const p=(o&&o.processorOptions)||{}; this.ratio=sampleRate/(p.targetSr||16000); this.gain=p.gain||1; this.frac=0; this.buf=[]; }
   process(inputs){
     const ch = inputs[0] && inputs[0][0];
     if(!ch) return true;
     let pos=this.frac;
-    for(; pos<ch.length; pos+=this.ratio){\n      const i0=Math.floor(pos), f=pos-i0;
+    for(; pos<ch.length; pos+=this.ratio){
+      const i0=Math.floor(pos), f=pos-i0;
       const nx=(i0+1<ch.length)?ch[i0+1]:ch[i0];
-      let s=(ch[i0]*(1-f)+nx*f)*this.gain;
-      s=s<-1?-1:(s>1?1:s);
+      const s=softClip((ch[i0]*(1-f)+nx*f)*this.gain);
       this.buf.push(s*32767);
     }
     this.frac=pos-ch.length;                 // carry the fractional read position into the next block
-    if(this.buf.length>=1024){\n      const pcm=new Int16Array(this.buf); this.buf.length=0;
+    if(this.buf.length>=1024){
+      const pcm=new Int16Array(this.buf); this.buf.length=0;
       this.port.postMessage(pcm.buffer,[pcm.buffer]);
     }
     return true;
@@ -136,6 +145,10 @@ function useLiveCaptionState(enabled: boolean) {
   const [lastDir, setLastDir] = useState('');
   const [liveSid, setLiveSid] = useState('');
   const [micActive, setMicActive] = useState(false);
+  const [audioStalled, setAudioStalled] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
+  const [micSilent, setMicSilent] = useState(false);
+  const [localLevel, setLocalLevel] = useState(0);
   const [deepseekReady, setDeepseekReady] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -144,6 +157,9 @@ function useLiveCaptionState(enabled: boolean) {
   const micRef = useRef<{ ctx: AudioContext; stream: MediaStream; node: AudioNode } | null>(null);
   const recordingRef = useRef(false);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const lastAudioRef = useRef(0);
+  const lastNonZeroAudioRef = useRef(0);
+  const micStartedAtRef = useRef(0);
   // control commands issued before the socket finished connecting (e.g. a fast tap on record):
   // queue them and flush on open, so 'start' is never silently dropped.
   const pendingRef = useRef<Record<string, unknown>[]>([]);
@@ -163,37 +179,94 @@ function useLiveCaptionState(enabled: boolean) {
     try { void m.ctx.close(); } catch { /* ignore */ }
     micRef.current = null;
     setMicActive(false);
+    setAudioStalled(false);
+    setMicMuted(false);
+    setMicSilent(false);
+    setLocalLevel(0);
   }, []);
 
   const startMic = useCallback(async () => {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Current browser lacks microphone access. Please use HTTPS to grant microphone permissions.');
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      // All browser audio processing OFF (same as the WEB build, where speaker diarization works).
-      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    });
+    stopMic();
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        // All browser audio processing OFF (same as the WEB build, where speaker diarization works).
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    const track = stream.getAudioTracks()[0];
+    if (track) {
+      setMicMuted(track.muted);
+      track.addEventListener('mute', () => setMicMuted(true));
+      track.addEventListener('unmute', () => {
+        setMicMuted(false);
+        lastNonZeroAudioRef.current = Date.now();
+      });
+    }
     const Ctx: typeof AudioContext =
       window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new Ctx({ sampleRate: TARGET_SR });
     if (ctx.state === 'suspended') { try { await ctx.resume(); } catch { /* iOS gesture-gate */ } }
     const src = ctx.createMediaStreamSource(stream);
+    // Monitor pre-gain raw input so a muted OS/host mic (tiny ~0.001 noise amplified by 12x) is still detected as silent.
+    const rawAnalyser = ctx.createAnalyser();
+    rawAnalyser.fftSize = 1024;
+    src.connect(rawAnalyser);
+    const rawBuf = new Float32Array(rawAnalyser.fftSize);
+    let lastRawCheck = 0;
+    let rawSignalActive = false;
     // Anti-alias low-pass just below the 16k Nyquist: if iOS ignores the 16k context request and runs at
     // 48k, our decimation would otherwise fold >8k content back as noise and hurt recognition.
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
     lp.frequency.value = 7600;
     src.connect(lp);
-    // Fixed LINEAR boost (no compressor / no AGC): raises the level so quiet/distant/loudspeaker audio reaches
-    // the ASR VAD, while preserving the natural per-speaker dynamics diarization relies on. The worklet clamps
-    // any clipping. If it clips too much on close/loud speech, lower this or use the Pickup sensitivity setting.
+    // Pickup gain + limiter + makeup matching desktop so quiet/distant mics reach the VAD cleanly without clipping.
     const boost = ctx.createGain();
-    boost.gain.value = 3.0;
+    boost.gain.value = 6.0;
     lp.connect(boost);
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -24;
+    limiter.knee.value = 24;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.15;
+    const makeup = ctx.createGain();
+    makeup.gain.value = 2.0;
+    boost.connect(limiter);
+    limiter.connect(makeup);
     const gain = getMicGain();               // mic sensitivity, read once at capture start
-    const send = (buf: ArrayBuffer) => {
+    const forwardPcm = (buf: ArrayBuffer) => {
+      const now = Date.now();
+      lastAudioRef.current = now;
+      if (now - lastRawCheck >= 100) {
+        lastRawCheck = now;
+        rawAnalyser.getFloatTimeDomainData(rawBuf);
+        let rawMax = 0;
+        for (let i = 0; i < rawBuf.length; i++) {
+          const a = Math.abs(rawBuf[i]);
+          if (a > rawMax) rawMax = a;
+        }
+        rawSignalActive = rawMax > 0.0015;
+        if (rawSignalActive) {
+          lastNonZeroAudioRef.current = now;
+          setMicSilent(false);
+        }
+      }
+      const arr = new Int16Array(buf);
+      let maxAbs = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const v = Math.abs(arr[i]);
+        if (v > maxAbs) maxAbs = v;
+      }
+      setLocalLevel(rawSignalActive ? maxAbs / 32768 : 0);
       const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(buf);
+      if (ws && ws.readyState === WebSocket.OPEN && buf.byteLength > 0) ws.send(buf);
     };
     const mute = ctx.createGain();
     mute.gain.value = 0;
@@ -203,34 +276,46 @@ function useLiveCaptionState(enabled: boolean) {
       // Preferred: AudioWorklet (realtime thread) — no dropped audio / added latency on iOS.
       await ctx.audioWorklet.addModule(captureWorkletUrl());
       const wnode = new AudioWorkletNode(ctx, 'ds-capture', { processorOptions: { targetSr: TARGET_SR, gain } });
-      wnode.port.onmessage = (e) => send(e.data as ArrayBuffer);
+      wnode.port.onmessage = (e) => forwardPcm(e.data as ArrayBuffer);
       node = wnode;
     } catch {
       // Fallback: ScriptProcessor (older WebViews without AudioWorklet).
       const sp = ctx.createScriptProcessor(4096, 1, 1);
       const ratio = ctx.sampleRate / TARGET_SR;
       sp.onaudioprocess = (e) => {
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
         const input = e.inputBuffer.getChannelData(0);
         const outLen = Math.floor(input.length / ratio);
+        if (outLen <= 0) return;
         const pcm = new Int16Array(outLen);
         for (let i = 0; i < outLen; i++) {
           const pos = i * ratio;
           const i0 = Math.floor(pos);
           const frac = pos - i0;
           const s = (input[i0] * (1 - frac) + (input[i0 + 1] ?? input[i0]) * frac) * gain;
-          pcm[i] = Math.max(-1, Math.min(1, s)) * 32767;
+          pcm[i] = softClip(s) * 32767;
         }
-        send(pcm.buffer);
+        forwardPcm(pcm.buffer);
       };
       node = sp;
     }
-    boost.connect(node);
+    makeup.connect(node);
     node.connect(mute);
     mute.connect(ctx.destination);
     micRef.current = { ctx, stream, node };
+    const now = Date.now();
+    lastAudioRef.current = now;
+    lastNonZeroAudioRef.current = now;
+    micStartedAtRef.current = now;
+    setAudioStalled(false);
+    setMicSilent(false);
     setMicActive(true);
-  }, []);
+  }, [stopMic]);
+
+  const reopenMic = useCallback(() => {
+    void startMic()
+      .then(() => setNotice('Microphone reconnected'))
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  }, [startMic]);
 
   /* ---------- Keep screen awake (prevent lock-screen interruption) ---------- */
   const requestWakeLock = useCallback(async () => {
@@ -294,8 +379,9 @@ function useLiveCaptionState(enabled: boolean) {
             setRunning(true); setStarting(false);
             if (m.sid) setLiveSid(m.sid as string);
             recordingRef.current = true;
-            void startMic();
-            setNotice('Recording resumed');
+            void startMic()
+              .then(() => setNotice('Recording resumed'))
+              .catch((e) => setError(e instanceof Error ? e.message : String(e)));
           } else {
             setRunning(!!m.running);
           }
@@ -303,7 +389,7 @@ function useLiveCaptionState(enabled: boolean) {
         case 'started':
           recordingRef.current = true;
           setRunning(true); setStarting(false); setPaused(false);
-          setLines([]); setPartial('');
+          setLines([]); setPartial(''); setStatus(EMPTY_STATUS);
           setLastDir((m.dir as string) || '');
           setLiveSid((m.sid as string) || '');
           setNotice('Recording started');
@@ -373,13 +459,48 @@ function useLiveCaptionState(enabled: boolean) {
     if (running) void requestWakeLock(); else releaseWakeLock();
   }, [running, requestWakeLock, releaseWakeLock]);
   useEffect(() => {
-    const onVis = () => { if (document.visibilityState === 'visible' && recordingRef.current) void requestWakeLock(); };
+    const onVis = () => {
+      if (document.visibilityState !== 'visible' || !recordingRef.current) return;
+      void requestWakeLock();
+      const mic = micRef.current;
+      if (mic && mic.ctx.state !== 'running') {
+        void mic.ctx.resume().then(() => { lastAudioRef.current = Date.now(); }).catch(() => {});
+      }
+    };
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
   }, [requestWakeLock]);
 
+  useEffect(() => {
+    if (!running || paused) { setAudioStalled(false); setMicSilent(false); return; }
+    let reopening = false;
+    const id = window.setInterval(() => {
+      const mic = micRef.current;
+      if (!mic) return;
+      const now = Date.now();
+      const gap = now - lastAudioRef.current;
+      const suspended = mic.ctx.state !== 'running';
+      if (suspended) void mic.ctx.resume().catch(() => {});
+      setAudioStalled(gap > 4000 || suspended);
+      const track = mic.stream.getAudioTracks()[0];
+      if (track) setMicMuted(track.muted);
+      if (now - micStartedAtRef.current > 3500 && now - lastNonZeroAudioRef.current > 3500) {
+        setMicSilent(true);
+      }
+      const dead = mic.stream.getAudioTracks().every((tr) => tr.readyState === 'ended' || !tr.enabled);
+      if (!reopening && document.visibilityState === 'visible' && (dead || gap > 15000)) {
+        reopening = true;
+        void startMic()
+          .then(() => setNotice('Microphone reconnected'))
+          .catch(() => setNotice('Microphone disconnected'))
+          .finally(() => { reopening = false; });
+      }
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [running, paused, startMic]);
+
   const start = useCallback(async (opts: StartOptions = {}) => {
-    setStarting(true); setError(''); setLines([]); setPartial('');
+    setStarting(true); setError(''); setLines([]); setPartial(''); setStatus(EMPTY_STATUS);
     try {
       await startMic();
     } catch (e) {
@@ -436,6 +557,7 @@ function useLiveCaptionState(enabled: boolean) {
 
   return {
     connected, authFailed, running, paused, starting, micActive, deepseekReady,
+    audioStalled, micMuted, micSilent, localLevel, reopenMic,
     lines, partial, status, notice, error, lastDir, liveSid,
     start, stop, setPaused: setPausedCmd, mark, rename, summarize,
   };
@@ -451,6 +573,6 @@ export function LiveCaptionProvider({ children }: { children: ReactNode }) {
 
 export function useLiveCaption() {
   const ctx = useContext(LiveCaptionContext);
-  if (!ctx) throw new Error('useLiveCaption must be used within a LiveCaptionProvider');
+  if (!ctx) throw new Error('useLiveCaption must be used inside LiveCaptionProvider');
   return ctx;
 }

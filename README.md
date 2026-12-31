@@ -161,9 +161,15 @@ pip install -r backend/requirements.txt
 # Run database migrations
 alembic upgrade head
 
-# Start backend server
-python -m backend.service.server --port 5901
+# Start backend server (reads the optional private .env in the repository root)
+python -m backend.service.server
 ```
+
+Restart the backend after editing `.env`; values already set in the process environment take precedence.
+A relative `RECORDS_DIR` is resolved under `backend/`. `LLM_PROVIDER=gemini` reads `GEMINI_API_KEY`,
+but the remote LLM is disabled unless `ALLOW_CROSS_BORDER_TRANSFER=true`. Use a local LLM if you need to keep that flag off.
+`SUPABASE_DB_URL` is an optional PostgreSQL DSN when remote transfers are allowed and `EECLASS_DB_DSN` is unset.
+Supabase object storage is not implemented; recordings still use local storage when `STORAGE_BACKEND=supabase`.
 
 #### Frontend:
 ```bash

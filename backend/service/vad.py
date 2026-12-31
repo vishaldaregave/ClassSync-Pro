@@ -130,13 +130,13 @@ class Segmenter:
         self.pos += FRAME
 
         if not self.speaking:
-            self.prebuf.append(frame)
+            self.prebuf.append((frame, p))
             if len(self.prebuf) > self.prebuf_max:
                 self.prebuf.pop(0)
             if p >= self.th_on:
                 self.speaking = True
-                self.buf = list(self.prebuf)
-                self.probs = [1.0] * len(self.buf)
+                self.buf = [sample for sample, _ in self.prebuf]
+                self.probs = [score for _, score in self.prebuf]
                 self.utt_start = self.pos - len(self.buf) * FRAME
                 self.prebuf = []
                 self.silence_run = 0
@@ -157,7 +157,11 @@ class Segmenter:
         return None
 
     # ---------- natural split: sentence finished, there's a pause ----------
+    def _has_min_speech(self, probabilities):
+        return sum(score >= self.th_off for score in probabilities) * FRAME >= self.min_speech
+
     def _close_natural(self):
+        has_speech = self._has_min_speech(self.probs)
         audio = np.concatenate(self.buf) if self.buf else np.zeros(0, dtype=np.float32)
         # trim trailing silence, but keep a little pad so it doesn't sound cut off
         if self.silence_run > self.pad:
@@ -173,8 +177,7 @@ class Segmenter:
         self.silence_run = 0
         self.prebuf = []
 
-        if audio.size < self.min_speech:
-            self.last_end = end
+        if not has_speech:
             return None  # too short, most likely a cough, a chair, or a page turning
 
         gap = max(0.0, (start - self.last_end) / SR)
@@ -210,13 +213,14 @@ class Segmenter:
         """When recording stops, flush the sentence that hasn't finished yet."""
         if not (self.speaking and self.buf):
             return None
+        has_speech = self._has_min_speech(self.probs)
         audio = np.concatenate(self.buf)
         start = self.utt_start
         end = start + audio.size
         self.speaking = False
         self.buf = []
         self.probs = []
-        if audio.size < self.min_speech:
+        if not has_speech:
             return None
         gap = max(0.0, (start - self.last_end) / SR)
         self.last_end = end

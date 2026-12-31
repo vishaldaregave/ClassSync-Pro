@@ -31,7 +31,12 @@ except Exception:
 
 
 def _dsn() -> str:
-    return os.environ.get("EECLASS_DB_DSN", "sqlite:///eeclass.db")
+    dsn = os.environ.get("EECLASS_DB_DSN")
+    if dsn:
+        return dsn
+    if os.environ.get("ALLOW_CROSS_BORDER_TRANSFER", "").strip().lower() in {"true", "1", "yes", "on"}:
+        return os.environ.get("SUPABASE_DB_URL") or "sqlite:///eeclass.db"
+    return "sqlite:///eeclass.db"
 
 
 def _sqlite_path() -> str:

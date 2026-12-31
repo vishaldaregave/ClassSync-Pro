@@ -102,8 +102,8 @@ class TestNetworkEgress(unittest.TestCase):
 
     def test_default_asr_provider_makes_no_egress(self):
         with EgressGuard() as guard:
-            # Load default configured provider (indicconformer)
-            prov = asr.get_provider("indicconformer", {"asr": {"backend": "indicconformer"}})
+            prov = asr.get_provider(cfg={"asr": {}})
+            self.assertEqual(prov.name, "whisper")
             sess_id = "test_egress_session"
             prov.stream_start(sess_id, language="hi")
             # Feed 1 second of silence

@@ -81,12 +81,10 @@ class TranslationAdapter:
             f"Output ONLY the translated text without commentary."
         )
 
-        try:
-            res = self.llm.chat(sys_prompt, text, retries=1)
-            return str(res).strip() if res else text
-        except Exception as e:
-            print(f"[translation] Fallback due to LLM error: {e}")
-            return f"[{tgt_name}] {text}"
+        res = self.llm.chat(sys_prompt, text, retries=1)
+        if not isinstance(res, str) or not res.strip() or res.strip() == text.strip():
+            raise ValueError("The translation model did not produce a distinct translation")
+        return res.strip()
 
     def translate_summary(
         self,
@@ -104,15 +102,7 @@ class TranslationAdapter:
             f"Keep LaTeX formulas unchanged. Output valid strict JSON only."
         )
 
-        try:
-            res = self.llm.chat(sys_prompt, json.dumps(summary_data, ensure_ascii=False), retries=1)
-            if isinstance(res, dict):
-                return res
-        except Exception as e:
-            print(f"[translation] Summary translation note: {e}")
-
-        # Fallback shallow translation
-        out = dict(summary_data)
-        if "summary" in out and isinstance(out["summary"], str):
-            out["summary"] = self.translate_text(out["summary"], "en", target_lang)
-        return out
+        res = self.llm.chat(sys_prompt, json.dumps(summary_data, ensure_ascii=False), retries=1)
+        if not isinstance(res, dict) or res.keys() != summary_data.keys():
+            raise ValueError("The translation model did not return the expected summary fields")
+        return res

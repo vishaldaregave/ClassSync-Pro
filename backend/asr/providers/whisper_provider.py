@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Dict, List, Optional
 import numpy as np
 
@@ -48,16 +47,14 @@ class WhisperProvider(VADChunkedProvider):
         a_cfg = (cfg or {}).get("asr", {})
         self.model_size = a_cfg.get("model", "small")
         self.compute_type = a_cfg.get("compute_type", "int8")
-        self.cpu_threads = a_cfg.get("cpu_threads", 6)
-        self.beam_size = a_cfg.get("beam_size", 1)
-        self.local_files_only = a_cfg.get("local_files_only", False)
+        self.cpu_threads = a_cfg.get("cpu_threads", 8)
+        self.beam_size = a_cfg.get("beam_size", 2)
+        self.local_files_only = a_cfg.get("local_files_only", True)
         self._model = None
-        self._initialized = False
 
     def _lazy_init(self) -> None:
-        if self._initialized:
+        if self._model is not None:
             return
-        self._initialized = True
         try:
             from faster_whisper import WhisperModel
             self._model = WhisperModel(
@@ -68,12 +65,12 @@ class WhisperProvider(VADChunkedProvider):
                 local_files_only=self.local_files_only,
             )
         except Exception as e:
-            print(f"[whisper] Model init note: {e}")
+            raise RuntimeError("Whisper model failed to load. Run the local AI setup and preflight.") from e
 
     def transcribe_segment(self, audio_float32: np.ndarray, language: str = "en") -> str:
-        self._lazy_init()
-        if len(audio_float32) < 1600:
+        if len(audio_float32) < 1600 or not np.any(audio_float32):
             return ""
+        self._lazy_init()
 
         lang = normalize_whisper_lang(language)
         if self._model is not None:
@@ -84,10 +81,10 @@ class WhisperProvider(VADChunkedProvider):
                     beam_size=self.beam_size,
                     condition_on_previous_text=False,
                     vad_filter=False,
+                    temperature=0.0,
+                    no_speech_threshold=0.6,
                 )
-                return "".join(s.text for s in segs).strip()
+                return " ".join(s.text.strip() for s in segs if s.text and s.text.strip())
             except Exception as e:
-                print(f"[whisper] Transcribe error: {e}")
-
-        dur = len(audio_float32) / 16000.0
-        return f"[Whisper {lang}: {dur:.1f}s]"
+                raise RuntimeError("Whisper failed to decode the audio segment.") from e
+        raise RuntimeError("Whisper model is not loaded.")

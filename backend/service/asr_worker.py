@@ -62,9 +62,23 @@ class ASRWorker:
     def _decode(self, audio, with_prompt):
         return self.backend.transcribe(audio, with_prompt=with_prompt)
 
+    def transcribe_preview(self, audio):
+        """Fast non-blocking preview decode for live partial captions during speech."""
+        if not self.ready or self.busy or self.backlog > 0 or self.backend is None:
+            return ""
+        try:
+            if getattr(self.backend, "name", "") == "whisper":
+                raw = self.backend.transcribe(audio, with_prompt=False, beam_size=1)
+            else:
+                raw = self.backend.transcribe(audio, with_prompt=False)
+            txt, _ = self._clean(raw, check_echo=False)
+            return txt
+        except Exception:
+            return ""
+
     def _prompt_words(self):
         """Tokenize the prompt for echo detection across English and Hindi."""
-        p = re.sub(r"[,\.!?;\:\s\u0964\u0965]+", " ", self.cfg.get("prompt") or "").strip().lower()
+        p = re.sub(r"[,\.!?;:\s\u0964\u0965]+", " ", self.cfg.get("prompt") or "").strip().lower()
         words = p.split()
         return set(words)
 
@@ -72,7 +86,7 @@ class ASRWorker:
         prompt_words = self._prompt_words()
         if not prompt_words or len(text) < 6:
             return False
-        clean_text = re.sub(r"[,\.!?;\:\s\u0964\u0965]+", " ", text).strip().lower()
+        clean_text = re.sub(r"[,\.!?;:\s\u0964\u0965]+", " ", text).strip().lower()
         words = clean_text.split()
         if not words:
             return False
@@ -97,9 +111,11 @@ class ASRWorker:
         self.thread = threading.Thread(target=self._loop, daemon=True, name="asr")
         self.thread.start()
 
-    def stop(self):
+    def stop(self, wait=True, timeout=25.0):
         self.running = False
         self.q.put(None)
+        if wait and self.thread and self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=timeout)
 
     def submit(self, utt, meta):
         self.q.put((utt, meta))
@@ -146,7 +162,7 @@ class ASRWorker:
         return text, None
 
     def _loop(self):
-        while self.running:
+        while True:
             item = self.q.get()
             if item is None:
                 break
@@ -154,6 +170,7 @@ class ASRWorker:
             t0 = time.time()
             text = ""
             reason = None
+            self.busy = True
             try:
                 raw_text = self._decode(utt.audio, with_prompt=True)
                 text, reason = self._clean(raw_text, check_echo=True)
@@ -164,13 +181,19 @@ class ASRWorker:
                     text, reason = self._clean(raw_text, check_echo=False)
             except Exception as e:
                 reason = f"decode error ({e})"
+            finally:
+                self.busy = False
 
             dur = len(utt.audio) / 16000.0
             self.total_audio += dur
             self.total_proc += time.time() - t0
 
             if text:
-                self.on_result(utt, meta, text, time.time() - t0)
+                try:
+                    self.on_result(utt, meta, text, time.time() - t0)
+                except Exception:
+                    import traceback
+                    traceback.print_exc()
             elif reason:
                 self.drops.append((time.time(), reason, dur))
                 if self.on_status:
@@ -206,7 +229,7 @@ try:
     def get_provider(name=None, cfg=None):
         cfg = cfg or {}
         if not name:
-            name = cfg.get("asr", {}).get("backend", "indicconformer")
+            name = cfg.get("asr", {}).get("backend", "whisper")
         cls = REGISTRY.get(name.lower(), IndicConformerProvider)
         return cls(cfg)
 

@@ -178,6 +178,9 @@ def list_devices():
 def pick_default_device():
     devs = list_devices()
     for d in devs:
+        if d["kind"] == "mic" and d["default"]:
+            return d["id"]
+    for d in devs:
         if d["kind"] == "mic" and d["api"] == "Windows WASAPI":
             return d["id"]
     for d in devs:
@@ -212,7 +215,7 @@ class BrowserCapture:
     **over HTTPS**, so the service is HTTPS and the page is served same-origin by this service.
     """
 
-    def __init__(self, on_error=None):
+    def __init__(self, on_error=None, agc=None):
         self.on_error = on_error
         self.frames = queue.Queue(maxsize=4000)   # network jitter is larger than local capture, so give the buffer plenty of room
         self.level = 0.0
@@ -220,6 +223,10 @@ class BrowserCapture:
         self._tail = np.zeros(0, dtype=np.float32)
         self._lock = threading.Lock()
         self._running = False
+        a = agc or {}
+        self.agc = AGC(target_rms=a.get("target_rms", 0.05),
+                       max_gain=a.get("max_gain", 8.0),
+                       floor=a.get("floor", 0.002)) if a.get("enabled", True) else None
 
     def start(self):
         self._running = True
@@ -236,6 +243,8 @@ class BrowserCapture:
             n = (buf.size // FRAME) * FRAME
             self._tail = buf[n:].copy()
             chunk = buf[:n]
+            if n and self.agc:
+                chunk = self.agc.process(chunk)
         if n:
             self.level = float(np.abs(chunk).max())
             for i in range(0, n, FRAME):

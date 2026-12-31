@@ -16,6 +16,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUBJECT_TERMS_PATH = os.path.normpath(os.path.join(HERE, "..", "data", "subject_terms.json"))
+COURSE_ALIASES = {
+    "cash memory": ("cache memory", re.compile(r"\b(cpu|processor|latency|cache)\b", re.IGNORECASE)),
+    "my sequel": ("mysql", re.compile(r"\b(database|query|sql|server)\b", re.IGNORECASE)),
+    "pie torch": ("pytorch", re.compile(r"\b(tensor|python|training|model)\b", re.IGNORECASE)),
+    "dead lock": ("deadlock", re.compile(r"\b(thread|process|mutex|resource)\b", re.IGNORECASE)),
+}
 
 
 def _phonetic_key(word: str) -> str:
@@ -75,6 +81,7 @@ class TermFixer:
         subjects: Optional[List[str]] = None,
         fuzzy: bool = True,
         max_length_change: float = 0.40,
+        include_builtin: bool = True,
     ):
         self.fuzzy = fuzzy
         self.max_length_change = max_length_change
@@ -84,7 +91,7 @@ class TermFixer:
 
         # 1. Load from subject_terms.json if available
         loaded_terms: List[str] = []
-        if os.path.exists(SUBJECT_TERMS_PATH):
+        if include_builtin and os.path.exists(SUBJECT_TERMS_PATH):
             try:
                 with open(SUBJECT_TERMS_PATH, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -127,55 +134,84 @@ class TermFixer:
 
         raw_text = text
         changes: List[Tuple[str, str]] = []
-        words = re.findall(r"\w+|[^\w\s]|\s+", text)
+        tokens = re.findall(r"\w+|[^\w\s]|\s+", text)
 
-        out_words: List[str] = []
+        out_tokens: List[str] = []
         i = 0
-        n = len(words)
+        n = len(tokens)
 
         while i < n:
-            word = words[i]
+            tok = tokens[i]
+            # Only start matching on word tokens so leading whitespace/punctuation is preserved intact.
+            if not re.match(r"^\w+$", tok):
+                out_tokens.append(tok)
+                i += 1
+                continue
+
             matched = False
+            # Build up to 4-word contiguous spans: word (space word){0..3}
+            spans: List[Tuple[int, str]] = []
+            end_idx = i
+            phrase_parts = [tok]
+            spans.append((i + 1, tok))
+            for _ in range(3):
+                if end_idx + 2 < n and tokens[end_idx + 1].isspace() and re.match(r"^\w+$", tokens[end_idx + 2]):
+                    phrase_parts.append(" ")
+                    phrase_parts.append(tokens[end_idx + 2])
+                    end_idx += 2
+                    spans.append((end_idx + 1, "".join(phrase_parts)))
+                else:
+                    break
 
-            # Check multi-word phrase matching up to 4 words
-            for window in (4, 3, 2, 1):
-                if i + window <= n:
-                    phrase = "".join(words[i : i + window]).strip()
-                    phrase_lower = phrase.lower()
+            for next_idx, phrase in reversed(spans):
+                phrase_lower = phrase.lower()
 
-                    # Exact case-insensitive match
-                    if phrase_lower in self._term_map:
-                        canonical = self._term_map[phrase_lower]
-                        if phrase != canonical:
-                            changes.append((phrase, canonical))
-                            out_words.append(canonical)
-                            i += window
-                            matched = True
-                            break
+                # Exact case-insensitive match
+                if phrase_lower in self._term_map:
+                    canonical = self._term_map[phrase_lower]
+                    if phrase != canonical:
+                        changes.append((phrase, canonical))
+                    out_tokens.append(canonical)
+                    i = next_idx
+                    matched = True
+                    break
 
-                    # Fuzzy / Phonetic match
-                    if self.fuzzy and len(phrase_lower) >= 4:
-                        p_key = _phonetic_key(phrase_lower)
-                        candidates = self._phonetic_map.get(p_key, [])
-                        for candidate in candidates:
-                            # Verify Levenshtein edit distance
-                            cand_lower = candidate.lower()
-                            max_dist = 2 if len(cand_lower) >= 6 else 1
-                            dist = _levenshtein(phrase_lower, cand_lower)
-                            if dist <= max_dist and phrase != candidate:
-                                changes.append((phrase, candidate))
-                                out_words.append(candidate)
-                                i += window
-                                matched = True
-                                break
-                    if matched:
+                alias = COURSE_ALIASES.get(phrase_lower) if self.fuzzy else None
+                if alias and alias[0] in self._term_map and alias[1].search(raw_text):
+                    canonical = self._term_map[alias[0]]
+                    changes.append((phrase, canonical))
+                    out_tokens.append(canonical)
+                    i = next_idx
+                    matched = True
+                    break
+
+                # Fuzzy / Phonetic match (never strip valid English plural suffixes)
+                if self.fuzzy and phrase_lower.isascii() and len(phrase_lower) >= 5:
+                    p_key = _phonetic_key(phrase_lower)
+                    candidates = self._phonetic_map.get(p_key, [])
+                    matches = []
+                    for candidate in candidates:
+                        cand_lower = candidate.lower()
+                        if phrase_lower in (cand_lower + "s", cand_lower + "es") or cand_lower in (phrase_lower + "s", phrase_lower + "es"):
+                            continue
+                        max_dist = 2 if len(cand_lower) >= 8 else 1
+                        dist = _levenshtein(phrase_lower, cand_lower)
+                        if dist <= max_dist and phrase != candidate:
+                            matches.append((dist, candidate))
+                    matches.sort()
+                    if matches and (len(matches) == 1 or matches[0][0] < matches[1][0]):
+                        candidate = matches[0][1]
+                        changes.append((phrase, candidate))
+                        out_tokens.append(candidate)
+                        i = next_idx
+                        matched = True
                         break
 
             if not matched:
-                out_words.append(word)
+                out_tokens.append(tok)
                 i += 1
 
-        corrected_text = "".join(out_words)
+        corrected_text = "".join(out_tokens)
 
         # Apply Length Guard: reject rewrites changing length by > 40%
         if not length_guard(raw_text, corrected_text, self.max_length_change):

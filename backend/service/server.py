@@ -40,6 +40,10 @@ from aiohttp import web, WSMsgType, WSCloseCode
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from env_config import apply_environment, load_environment
+
+load_environment()
+
 import audio as audio_mod
 from vad import Segmenter
 from asr import ASRWorker
@@ -72,7 +76,7 @@ def load_config():
     if not os.path.exists(p):
         p = os.path.join(HERE, "config.example.json")
     with open(p, encoding="utf-8") as f:
-        return json.load(f)
+        return apply_environment(json.load(f))
 
 
 # ---------- Personalization feedback: keep accumulating user-corrected terms into records/learned_terms.json ----------
@@ -205,6 +209,11 @@ class Session:
         self._seg_lock = threading.Lock()
         self._seg_busy = False
         self._seg_stopping = False   # stopping: in-flight segmentation workers must not emit anymore (avoids hanging on stop / writing to a closed file)
+        self._stopping = False       # shutdown in progress: do not submit new futures to pools
+        self._pump_thread = None
+        self._partial_busy = False
+        self._last_partial_t = 0.0
+        self._last_partial_samples = 0
         self._emit_lock = threading.Lock()   # serialize emission (worker thread vs stop thread)
         self._trans_lock = threading.Lock()  # serialize read-modify-write of translations.json (concurrent translation pool)
 
@@ -343,6 +352,7 @@ class Session:
 
         # homophone term correction: locally fix homophone errors (a correct term transcribed as a same-sounding
         # wrong one) using the term list. Effective on any backend (SenseVoice/Paraformer/whisper).
+        self.hl.set_terms(subject + list(a.get("terms") or []))
         self.tfix = None
         try:
             from term_fix import TermFixer
@@ -351,7 +361,7 @@ class Session:
             terms = list(a.get("terms") or []) + hotwords + learned + subject_local
             if terms:
                 # accent mode: zh/z, n/l, f/h, front/back nasals count as one sound for 3+ character terms
-                self.tfix = TermFixer(terms, fuzzy=bool(a.get("accent_fuzzy", True)))
+                self.tfix = TermFixer(terms, fuzzy=bool(a.get("accent_fuzzy", True)), include_builtin=False)
         except Exception as e:
             print(f"⚠️ Homophone correction disabled: {e}")
 
@@ -395,20 +405,18 @@ class Session:
                                      self.cfg["speaker"].get("voiceprint_threshold", VOICEPRINT_THRESHOLD))
         except Exception:
             pass
-        if self.ai_correct:
-            self.corrector = DeepSeek(self.cfg)
+        _ds_shared = DeepSeek(self.cfg)
+        _ds_alive = _ds_shared.ready and _ds_shared.is_reachable()
+        if self.ai_correct and _ds_alive:
+            self.corrector = _ds_shared
             self.correct_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="aicorrect")
-        if self.translate_from != self.translate_to or self.translate_wu:
-            ds = DeepSeek(self.cfg)
-            if ds.ready:
-                self.translator = ds
-                self.translate_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="translate")
-        # smart segmentation runs only in whole-sentence (VAD) mode; streaming already segments itself. Without DeepSeek configured, it falls back to one line per fragment.
-        if self.smart_seg and not self.streaming:
-            ds = DeepSeek(self.cfg)
-            if ds.ready:
-                self.segmenter_ds = ds
-                self.seg_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smartseg")
+        if (self.translate_from != self.translate_to or self.translate_wu) and _ds_alive:
+            self.translator = _ds_shared
+            self.translate_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="translate")
+        # smart segmentation runs only in whole-sentence (VAD) mode; streaming already segments itself. Without DeepSeek reachable, it falls back to one line per fragment immediately.
+        if self.smart_seg and not self.streaming and _ds_alive:
+            self.segmenter_ds = _ds_shared
+            self.seg_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smartseg")
         if self.streaming:
             from stream_asr import ProviderStreamingASR
             backend_choice = self.cfg["asr"].get("backend", "whisper")
@@ -467,7 +475,8 @@ class Session:
         self.running = True
         # resume: shift t0 back by t_offset so elapsed/total duration stay continuous and blackboard shots align by second (don't overwrite with a bare time.time())
         self.t0 = time.time() - self.t_offset
-        threading.Thread(target=self._pump, daemon=True, name="segment").start()
+        self._pump_thread = threading.Thread(target=self._pump, daemon=True, name="segment")
+        self._pump_thread.start()
         return {"model_load_s": round(load_s, 1), **self.dev_info,
                 "speaker_error": self.spk.err, "word": word_info}
 
@@ -476,22 +485,39 @@ class Session:
         self._seg_stopping = True    # in-flight segmentation workers stop emitting from now on, so shutdown isn't held up by them
         if self.cap:
             self.cap.stop()
+        if self._pump_thread is not None and self._pump_thread.is_alive():
+            self._pump_thread.join(timeout=2.0)
+        # Drain any frames already queued by capture before flushing VAD
+        if self.cap and not self.paused:
+            while True:
+                try:
+                    frame = self.cap.frames.get_nowait()
+                except Exception:
+                    break
+                self.rec.write_audio(frame)
+                try:
+                    utt = (self.sasr or self.seg).push(frame)
+                except Exception:
+                    utt = None
+                if utt is not None:
+                    self._dispatch(utt)
         tail = (self.sasr or self.seg).flush()
         if tail is not None:
             self._dispatch(tail)
-        time.sleep(0.3)
         if self.sepworker is not None:
             # let the separation worker finish the segments still in its queue before we tear down (its ASR backend is self.asr's)
             _deadline = time.time() + 30
             while (self.sepworker.backlog > 0 or self.sepworker.busy) and time.time() < _deadline:
                 time.sleep(0.2)
             self.sepworker.stop()
-        self.asr.stop()
+        # Drain queued ASR utterances and wait for the ASR thread BEFORE shutting down pools or writing meta.json
+        self.asr.stop(wait=True, timeout=25.0)
+        self._stopping = True
         # smart segmentation: don't wait on in-flight DeepSeek calls (or stop would hang for a dozen seconds); _seg_stopping is already set,
         # so when that worker returns it won't emit either. Just flush the not-yet-formed fragments in the buffer one by one, don't lose the last half-sentence.
         if self.seg_pool is not None:
             self.seg_pool.shutdown(wait=False)
-            self._seg_flush_all()
+        self._seg_flush_all()
         if self.correct_pool is not None:
             self.correct_pool.shutdown(wait=False)   # drop unfinished corrections; don't hold up stopping
         if self.translate_pool is not None:
@@ -590,6 +616,22 @@ class Session:
             threading.Thread(target=_rc, daemon=True).start()
         return res, meta
 
+    def _emit_partial_async(self, audio_snap):
+        try:
+            txt = self.asr.transcribe_preview(audio_snap)
+            if txt and self.running and not self._stopping and not self.paused and getattr(self.seg, "speaking", False):
+                if self.tfix is not None:
+                    _, txt, _ = self.tfix.fix(txt)
+                if self.corrections:
+                    txt = Library.apply_corrections(txt, self.corrections)
+                if self.cfg["asr"].get("greek_symbols", True):
+                    txt, _ = greek.normalize(txt)
+                txt = (txt or "").strip()
+                if txt and getattr(self.seg, "speaking", False):
+                    self.emit({"type": "partial", "text": txt})
+        finally:
+            self._partial_busy = False
+
     # ---------- capture -> segmentation ----------
     def _pump(self):
         while self.running:
@@ -606,7 +648,29 @@ class Session:
                 self._on_status(f"{'Streaming ASR' if self.streaming else 'VAD'} error: {e}")
                 continue
             if utt is not None:
+                self._last_partial_samples = 0
+                self._last_partial_t = 0.0
                 self._dispatch(utt)
+            elif not self.streaming and self.sepworker is None and self.seg is not None and self.seg.speaking:
+                n_samples = len(self.seg.buf) * 512
+                now = time.time()
+                if (
+                    n_samples >= 16000
+                    and (n_samples - self._last_partial_samples) >= 14400
+                    and (now - self._last_partial_t) >= 0.95
+                    and not self._partial_busy
+                    and not self.asr.busy
+                    and self.asr.backlog == 0
+                    and not self.segmenter_ds
+                ):
+                    # Snapshot up to the current speech buffer (max 5.5s) for non-blocking live partial preview
+                    frames_snap = list(self.seg.buf[-172:])
+                    if frames_snap:
+                        self._partial_busy = True
+                        self._last_partial_samples = n_samples
+                        self._last_partial_t = now
+                        audio_snap = np.concatenate(frames_snap)
+                        threading.Thread(target=self._emit_partial_async, args=(audio_snap,), daemon=True).start()
 
     def _dispatch(self, utt):
         if self.sepworker is not None and not self.streaming:
@@ -682,8 +746,10 @@ class Session:
     def _on_text(self, utt, meta, text, proc_s, translation=""):
         # first apply homophone term correction (mapping/range/derivative...), then this course's fixed corrections.
         # both paths (the whole-sentence ASRWorker callback and the direct streaming call) go through here, so one place covers all.
+        raw_text = text
+        term_changes = []
         if self.tfix is not None:
-            _, text, _ = self.tfix.fix(text)
+            _, text, term_changes = self.tfix.fix(text)
         # fixed errors like "Green's formula" being misheard as "Green Company" are corrected here in one pass,
         # so what's written to the doc, saved to disk, and highlighted afterward is all the corrected text.
         if self.corrections:
@@ -704,9 +770,10 @@ class Session:
         if self.smart_seg and self.seg_pool and self.segmenter_ds and self.running and not translation:
             self._seg_feed(text, utt.start, utt.end, sid, utt.gap_before, conf)
         else:
-            self._emit_line(text, utt.start, utt.end, sid, utt.gap_before, conf, proc_s, translation)
+            self._emit_line(text, utt.start, utt.end, sid, utt.gap_before, conf, proc_s, translation,
+                            provenance={"raw_segment_text": raw_text, "term_changes": term_changes})
 
-    def _emit_line(self, text, start, end, sid, gap, conf, proc_s=0.0, translation=""):
+    def _emit_line(self, text, start, end, sid, gap, conf, proc_s=0.0, translation="", provenance=None):
         """Write a line (possibly merged from multiple fragments) to disk and push it to the frontend. line_id/paragraph state are maintained here.
         Serialized with a lock: the smart-segmentation worker thread and the stop wrap-up thread may call it concurrently.
         If a paragraph contains multiple sentences (already carrying sentence-ending punctuation), split it line by line at each sentence end -- the content is unchanged.
@@ -715,16 +782,16 @@ class Session:
         sents = [s for s in sents if s]
         with self._emit_lock:
             if len(sents) <= 1:
-                self._emit_line_locked(text, start, end, sid, gap, conf, proc_s, translation)
+                self._emit_line_locked(text, start, end, sid, gap, conf, proc_s, translation, provenance)
             else:
                 # a multi-sentence segment: the segment-level translation is attached to the first line only
                 for i, s in enumerate(sents):
                     self._emit_line_locked(s, start, end, sid,
                                            gap if i == 0 else 0.0, conf,
                                            proc_s if i == 0 else 0.0,
-                                           translation if i == 0 else "")
+                                           translation if i == 0 else "", provenance)
 
-    def _emit_line_locked(self, text, start, end, sid, gap, conf, proc_s=0.0, translation=""):
+    def _emit_line_locked(self, text, start, end, sid, gap, conf, proc_s=0.0, translation="", provenance=None):
         p = self.cfg["paragraph"]
         speaker_changed = (self.last_speaker is not None and sid != self.last_speaker)
         # some teachers talk for over ten minutes without pausing, and relying on pauses alone would produce one giant paragraph,
@@ -764,21 +831,27 @@ class Session:
             "kind": kind,
             "score": score,
             "reasons": reasons,
+            "highlight_spans": self.hl.spans(text, reasons),
             "new_para": bool(new_para),
             "proc_s": round(proc_s, 2),
         }
         self.last_speaker = sid
         self.last_line_id = self.line_id
+        if provenance:
+            rec.update(provenance)
         try:
             self.rec.write(rec)
         except Exception as e:
             self._on_status(f"Failed to write record: {e}")
         if self.word is not None and not (self.only_key and not kind):
             self.word.push(rec)
-        self.emit({"type": "line", **rec})
+        self.emit({"type": "line", **{key: value for key, value in rec.items() if key not in ("raw_segment_text", "term_changes")}})
         # AI real-time correction: emit the original instantly, then asynchronously let DeepSeek fix homophone typos and push line_update when done
-        if self.ai_correct and self.correct_pool and self.corrector and self.corrector.ready:
-            self.correct_pool.submit(self._ai_correct, rec["id"], rec["ts"], text)
+        if not self._stopping and self.ai_correct and self.correct_pool and self.corrector and self.corrector.ready:
+            try:
+                self.correct_pool.submit(self._ai_correct, rec["id"], rec["ts"], text)
+            except RuntimeError:
+                pass
         # Translation subtitle line, attached below the original. The Gummy backend already produced the
         # translation in the same pass, so just attach it (no DeepSeek call). Otherwise: Wu backend translates
         # to target language; else translate from translate_from into translate_to (skipped when equal).
@@ -787,12 +860,16 @@ class Session:
         # original line above is emitted immediately, so the source text stays real-time regardless.
         if translation:
             self._save_translation(rec["id"], translation)
-        if self.translate_wu:
-            if self.translate_pool and text.strip():
-                self.translate_pool.submit(self._translate_line, rec["id"], text, 'wu', 'zh')
-        elif self.translate_from != self.translate_to:
-            if self.translate_pool and self._should_translate_lang(text, self.translate_from):
-                self.translate_pool.submit(self._translate_line, rec["id"], text, self.translate_from, self.translate_to)
+        if not self._stopping:
+            try:
+                if self.translate_wu:
+                    if self.translate_pool and text.strip():
+                        self.translate_pool.submit(self._translate_line, rec["id"], text, 'wu', 'zh')
+                elif self.translate_from != self.translate_to:
+                    if self.translate_pool and self._should_translate_lang(text, self.translate_from):
+                        self.translate_pool.submit(self._translate_line, rec["id"], text, self.translate_from, self.translate_to)
+            except RuntimeError:
+                pass
 
     # ---------- DeepSeek smart segmentation ----------
     _SEG_NORM = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
@@ -831,7 +908,7 @@ class Session:
             chars = sum(len(f["text"]) for f in self._seg_frags)
             # once sentence-ending punctuation appears in the buffer -> emit immediately (_emit_line splits on punctuation), no more waiting for DeepSeek;
             # only hand off to smart segmentation while there's no sentence-ending punctuation yet (a half-sentence). The character/count safety valves still backstop.
-            buf_has_end = bool(re.search(r"[。！？!?]", "".join(f["text"] for f in self._seg_frags)))
+            buf_has_end = bool(re.search(r"(?:[。！？!?]|(?<!\d)\.(?:\s|$))", "".join(f["text"] for f in self._seg_frags)))
             if buf_has_end or n >= self.SEG_FORCE_FRAGS or chars >= self.SEG_FORCE_CHARS:
                 frags = self._seg_frags
                 self._seg_frags = []
@@ -852,11 +929,14 @@ class Session:
             out = self.segmenter_ds.segment([f["text"] for f in snapshot], topic=self.title or "")
             self._seg_apply(snapshot, out)
         except Exception:
-            pass
+            self.segmenter_ds = None
+            if not self._seg_stopping:
+                self._seg_flush_all()
         finally:
             with self._seg_lock:
                 self._seg_busy = False
-            self._seg_flush_maybe()   # new fragments may have accumulated during processing
+            if self.segmenter_ds is not None:
+                self._seg_flush_maybe()   # new fragments may have accumulated during processing
 
     def _seg_apply(self, snapshot, out):
         commit_texts = []
@@ -1139,6 +1219,7 @@ class App:
         #   self.sessions[cid] = {"s": Session, "ws": ws or None, "detached_at": float or None}
         self._open_ws = weakref.WeakSet()   # every live socket (/ws and /ws_meeting), closed on shutdown
         self.sessions = {}
+        self._caption_sockets = {}
         self.cid_user = {}        # {cid: voiceprint-library account id} -- computed from the token at connect time, used when recording starts / renaming
         self.cid_admin = {}       # {cid: bool} -- whether this connection's account is an admin; computed at connect (handle_cmd has no request in scope)
         self.max_sessions = int(self.cfg["server"].get("max_sessions", 8))
@@ -1201,6 +1282,10 @@ class App:
             ent = self.sessions.get(cid)
             if ent and ent.get("ws") is not None:
                 self._send_soon(ent["ws"], msg)
+            elif ent is None and msg.get("type") == "error":
+                connection = self._caption_sockets.get(cid)
+                if connection:
+                    self._send_soon(connection[0], msg)
         return emit
 
     # ---------- Meeting translator (isolated, cloud) ----------
@@ -1538,10 +1623,21 @@ class App:
             return web.json_response({"error": "Invalid or missing token"}, status=401)
         # cid: client id (the frontend stores it in localStorage). Used to recover one's own session on reconnect.
         cid = request.query.get("cid") or secrets.token_urlsafe(6)
-        # which account this connection belongs to -> decides which private voiceprint library to use/write (needed for starting recording and renaming mid-recording)
-        self.cid_user[cid] = self._user_key_for_token(self._req_token(request))
-        self.cid_admin[cid] = self.is_admin(request)   # remember admin status here; handle_cmd has no request
+        user_key = self._user_key_for_token(self._req_token(request))
+        ent = self.sessions.get(cid)
+        current = self._caption_sockets.get(cid)
+        if ((ent and ent.get("user_key") != user_key)
+                or (current and current[1] != user_key)):
+            return web.json_response({"error": "This caption connection belongs to another account"}, status=403)
+        if ent and ent.get("starting"):
+            return web.json_response({"error": "The caption session is still starting; retry shortly"}, status=409)
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
+        if not ws.can_prepare(request).ok:
+            return web.json_response({"error": "Expected a WebSocket upgrade"}, status=400)
+        # which account this connection belongs to -> decides which private voiceprint library to use/write (needed for starting recording and renaming mid-recording)
+        self.cid_user[cid] = user_key
+        self.cid_admin[cid] = self.is_admin(request)   # remember admin status here; handle_cmd has no request
+        self._caption_sockets[cid] = (ws, user_key)
         await ws.prepare(request)
         self._open_ws.add(ws)
 
@@ -1557,7 +1653,9 @@ class App:
             "type": "hello",
             "devices": audio_mod.list_devices(),
             "default_device": audio_mod.pick_default_device(),
-            "config": self.cfg,
+            "config": {section: {key: self.cfg.get(section, {}).get(key) for key in keys}
+                       for section, keys in {"asr": ("backend", "model", "streaming"),
+                                             "vad": ("threshold",), "paragraph": ("new_para_gap_ms",)}.items()},
             "running": resumed,
             "resumed": resumed,
             "sid": os.path.basename(ent["s"].rec.dir) if resumed else None,
@@ -1565,6 +1663,8 @@ class App:
 
         try:
             async for msg in ws:
+                if self._caption_sockets.get(cid) != (ws, user_key):
+                    break
                 if msg.type == WSMsgType.BINARY:
                     # mic audio pushed from the web page (16k mono Int16) -> fed into this cid's session
                     ent = self.sessions.get(cid)
@@ -1596,6 +1696,8 @@ class App:
                 # (clients that reconnect with a fresh cid would otherwise leak an entry each time);
                 # a reconnect with the same cid re-populates them at connect. Guarded by "ws is ws"
                 # so a reconnect that already took over this cid keeps its own entries.
+            if self._caption_sockets.get(cid) == (ws, user_key):
+                self._caption_sockets.pop(cid, None)
                 self.cid_user.pop(cid, None)
                 self.cid_admin.pop(cid, None)
         return ws
@@ -1640,7 +1742,7 @@ class App:
                 return
             # reserve the slot now (synchronously, before any await) so the count above already includes us
             self.sessions[cid] = {"s": None, "ws": ws, "detached_at": None, "starting": True,
-                                  "last_audio": time.time()}
+                                  "last_audio": time.time(), "user_key": user_key}
             # each session reads its own config copy, avoiding parameter clobbering when classes start concurrently
             cfg = load_config()
             # Biometric voiceprint consent: off by default; requires explicit opt-in
@@ -1658,18 +1760,21 @@ class App:
                 cfg["server"]["save_wav"] = False
             for k in ("backend", "streaming", "model", "cpu_threads", "beam_size"):
                 if m.get(k) is not None:
+                    if k == "model" and m[k] == m.get("backend"):
+                        continue
                     cfg["asr"][k] = m[k]
             # In India deployment, route to supported backends and fallback safely
             b = cfg["asr"].get("backend", "whisper")
             if b.startswith("aliyun") or b not in ("whisper", "sarvam", "bhashini", "zipformer", "indicconformer"):
                 b = "whisper"
             elif b == "indicconformer":
-                _ic_dir = os.path.normpath(os.path.join(HERE, cfg.get("asr", {}).get("indicconformer", {}).get("model_dir", "models/indicconformer")))
-                if not os.path.exists(os.path.join(_ic_dir, "model.onnx")):
-                    b = "whisper"
+                b = "whisper"
             cfg["asr"]["backend"] = b
             if b == "whisper":
                 cfg["asr"]["streaming"] = False
+                _tf = m.get("translate_from")
+                if _tf in ("zh", "en", "fr", "de", "it", "ja", "ko", "es", "ru", "hi", "mr"):
+                    cfg["asr"]["language"] = _tf
             # overlapping-speech separation works per VAD segment, so it can't ride the continuous streaming path.
             # When it's on, keep the user's chosen model but run it in its offline whole-sentence form (same model,
             # segment-by-segment) -- so any model, including the cloud ones, can be used with separation.
@@ -2487,7 +2592,7 @@ class App:
         ds = DeepSeek(self.cfg)
         if not ds.ready:
             return web.json_response(
-                {"error": "DeepSeek API key is not configured. Add it to service/config.json as deepseek.api_key or set DEEPSEEK_API_KEY environment variable."},
+                {"error": ds.unavailable_reason or "The configured LLM is unavailable."},
                 status=503)
         # recognize this session's blackboard shots and fold them into the summary
         board = ""
@@ -3141,7 +3246,7 @@ class App:
     async def api_asr_active(self, request):
         if not self.check_token(request):
             return web.json_response({"error": "Invalid or missing token"}, status=401)
-        backend = self.cfg.get("asr", {}).get("backend", "indicconformer")
+        backend = self.cfg.get("asr", {}).get("backend", "whisper")
         lang = self.cfg.get("asr", {}).get("language", "en-IN")
         return web.json_response({"active_provider": backend, "language": lang})
 
@@ -3221,9 +3326,15 @@ class App:
             return web.json_response({"error": "Invalid parameters"}, status=400)
         from translation import TranslationAdapter
         adapter = TranslationAdapter(self.cfg)
-        translated = await asyncio.get_running_loop().run_in_executor(
-            None, adapter.translate_text, text, src, tgt
-        )
+        try:
+            translated = await asyncio.get_running_loop().run_in_executor(
+                None, adapter.translate_text, text, src, tgt
+            )
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc), "code": "translation_unavailable"}, status=503)
+        except (OSError, ValueError):
+            return web.json_response({"error": "Translation failed. The source text is unchanged.",
+                                      "code": "translation_failed"}, status=502)
         return web.json_response({"translated_text": translated, "source_lang": src, "target_lang": tgt})
 
     # ---------- reference material: course syllabus ----------
@@ -4219,9 +4330,36 @@ class App:
                               client_max_size=2 * 1024 * 1024 * 1024)   # allow large uploads (meeting file library: PPT/video); nginx set to unlimited
 
         # /health isn't token-checked: devices rely on it to tell whether the service is up, and it leaks nothing
-        app.router.add_get("/health", lambda r: web.json_response(
-            {"ok": True, "needs_token": bool(self.token),
-             "deepseek": DeepSeek(self.cfg).ready}))
+        health_llm = DeepSeek(self.cfg)
+
+        async def health(request):
+            return web.json_response({"ok": True, "needs_token": bool(self.token),
+                                      "deepseek": await asyncio.to_thread(lambda: health_llm.ready)})
+
+        async def ai_health(request):
+            if not self.check_token(request):
+                return web.json_response({"error": "Invalid or missing token"}, status=401)
+            if not self.is_admin(request):
+                return web.json_response({"error": "Administrator access required"}, status=403)
+            available = await asyncio.to_thread(lambda: health_llm.ready)
+            configured = self.cfg.get("asr", {})
+            workers = [entry["s"].asr for entry in self.sessions.values()
+                       if entry.get("s") and entry["s"].running and not entry["s"].streaming]
+            return web.json_response({
+                "asr": {"configured_provider": configured.get("backend", "whisper"),
+                        "configured_model": configured.get("model", "small"),
+                        "workers": [{"provider": worker.backend_name,
+                                     "loaded": worker.ready,
+                                     "device": getattr(worker.backend, "device", None),
+                                     "compute_type": getattr(worker.backend, "compute_type", None),
+                                     "real_time_factor": round(worker.rtf, 3) if worker.total_audio > 0.5 else None,
+                                     "queue_length": worker.backlog} for worker in workers]},
+                "llm": {"provider": health_llm.provider, "model": health_llm.model, "available": available},
+                "inference_probe": "Run backend/scripts/preflight.py for verified model inference.",
+            })
+
+        app.router.add_get("/health", health)
+        app.router.add_get("/api/ai/health", ai_health)
 
         # Modular route registration via backend/routers/
         import routers
@@ -4316,20 +4454,17 @@ def main():
     async def on_start(_):
         app_obj.loop = asyncio.get_running_loop()
         asyncio.create_task(app_obj.ticker())
-        tk = ("?token=" + app_obj.token) if app_obj.token else ""
         print("\nClassSync Live Captions service started")
         print(f"  Local Panel: https://localhost:{port}/panel.html")
         if os.path.isdir(WEBAPP_DIR):
-            print(f"  Web (Local): https://localhost:{port}/app/course{tk}")
+            print(f"  Web (Local): https://localhost:{port}/app/course")
             for ip in ips:
-                print(f"  Web (LAN):   https://{ip}:{port}/app/course{tk}")
+                print(f"  Web (LAN):   https://{ip}:{port}/app/course")
             if not ips:
                 print("  (LAN IP not detected; verify network connection)")
         else:
             print("  Frontend not built: run npm run build in frontend directory")
             print("      BASE_PATH=/app/ npm run build")
-        if app_obj.token:
-            print(f"  Admin Token: {app_obj.token} (Confidential master token; do not expose)")
         print(f"  Records Dir: {os.path.normpath(os.path.join(HERE, app_obj.cfg['server']['records_dir']))}")
         print(f"  Listening:   {host}:{port}"
               + (" (LAN accessible)" if host == "0.0.0.0" else " (Local only)"))

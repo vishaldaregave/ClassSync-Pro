@@ -47,6 +47,30 @@ class Highlighter:
         self.win = h_cfg.get("repeat_window_s", self._data.get("repeat_window_s", 90))
         self.rep_sim = h_cfg.get("repeat_similarity", self._data.get("repeat_similarity", 0.75))
         self.recent: List[Tuple[float, str]] = []
+        self.terms = []
+
+    def set_terms(self, terms):
+        unique = sorted({term.strip() for term in terms if len(term.strip()) >= 4}, key=lambda term: (-len(term), term))
+        self.terms = [re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)", re.IGNORECASE) for term in unique[:256]]
+
+    def spans(self, text, reasons):
+        if not self.enabled:
+            return []
+        candidates = []
+        for reason in reasons:
+            category, separator, cue = reason.partition(":")
+            if separator and cue:
+                for match in re.finditer(r"(?<!\w)" + re.escape(cue) + r"(?!\w)", text, re.IGNORECASE):
+                    candidates.append((match.start(), match.end(), category))
+        for pattern in self.terms:
+            candidates.extend((match.start(), match.end(), "course_term") for match in pattern.finditer(text))
+        spans = []
+        last_end = 0
+        for start, end, reason in sorted(candidates, key=lambda candidate: (candidate[0], -candidate[1])):
+            if start >= last_end:
+                spans.append({"start": start, "end": end, "text": text[start:end], "reason": reason})
+                last_end = end
+        return spans
 
     def _load_rules(self) -> None:
         if os.path.exists(self.data_path):

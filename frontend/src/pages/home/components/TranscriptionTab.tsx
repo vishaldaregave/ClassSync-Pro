@@ -12,6 +12,18 @@ import ClassFileLibrary, { type ClassFile } from '@/components/feature/ClassFile
 import DocPanel from '@/components/feature/DocPanel';
 import { downloadSubtitle, hasSubtitleTiming, type SubtitleFormat } from '@/lib/exportSubtitle';
 
+function highlightedText(line: TranscriptLine) {
+  const chars = Array.from(line.text);
+  let offset = 0;
+  const fragments = [];
+  for (const span of line.highlight_spans ?? []) {
+    if (span.start < offset || span.end <= span.start || chars.slice(span.start, span.end).join('') !== span.text) continue;
+    fragments.push(chars.slice(offset, span.start).join(''), <mark key={span.start} className="bg-amber-100 text-slate-950 underline">{span.text}</mark>);
+    offset = span.end;
+  }
+  return [...fragments, chars.slice(offset).join('')];
+}
+
 type RecordingStatus = 'idle' | 'recording' | 'paused';
 
 interface TranscriptionTabProps {
@@ -148,6 +160,7 @@ export default function TranscriptionTab({
   const liveMapped: TranscriptLine[] = live.lines.map((l) => ({
     id: l.id, ts: l.ts, speaker: l.speaker, speaker_id: l.speaker_id,
     text: l.text, kind: l.kind, new_para: l.new_para,
+    highlight_spans: l.highlight_spans,
     start: l.start, end: l.end, translation: l.translation,
   } as TranscriptLine));
   // Continued recording: show the old transcript + what's newly said, joined together (when sid == the session being recorded and history exists);
@@ -249,6 +262,9 @@ export default function TranscriptionTab({
         micActive={live.micActive}
         audioStalled={live.audioStalled}
         micLost={live.micLost}
+        micMuted={live.micMuted}
+        micSilent={live.micSilent}
+        localLevel={live.localLevel}
         onReopenMic={live.reopenMic}
         gain={live.gain}
         onGainChange={live.setGain}
@@ -438,7 +454,7 @@ export default function TranscriptionTab({
           <ShotStrip shots={shots} onSeek={(t) => playerRef.current?.seek(t)} onDelete={onDeleteShot} onNote={onNoteShot} />
         ) : (
           <div ref={boxRef} className="min-h-[420px] max-h-[calc(100vh-280px)] overflow-y-auto pr-1" style={{ fontSize: `${(14 * fontScale) / 100}px` }}>
-            {lines.length > 0 || shots.length > 0 ? (
+            {lines.length > 0 || shots.length > 0 || !!live.partial ? (
               <div className="space-y-3">
                 {lines.map((l, i) => {
                   const before = shotsBefore(l, lines[i - 1]);
@@ -499,11 +515,11 @@ export default function TranscriptionTab({
                             <span
                               onClick={() => { if (showPlayer) playerRef.current?.seek(l.start ?? 0); }}
                               className={`text-[1em] leading-relaxed text-foreground-700 break-words [overflow-wrap:anywhere] ${
-                                KIND_STYLE[l.kind ?? ''] ?? ''
+                                !l.highlight_spans?.length ? KIND_STYLE[l.kind ?? ''] ?? '' : ''
                               } ${showPlayer ? 'cursor-pointer hover:text-accent-700' : ''}`}
                               title={showPlayer ? t('jump_to_this_line_s_audio') : undefined}
                             >
-                              {l.text}
+                              {highlightedText(l)}
                             </span>
                             {/* The Edit button -> enter line-by-line editing */}
                             {canEdit && (
