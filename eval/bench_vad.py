@@ -153,6 +153,12 @@ def evaluate_profile(audio, annotations, profile, vad):
     metrics = score_intervals(annotations, intervals, len(audio) / SR)
     metrics.update({
         "utterance_count": len(intervals),
+        "unmatched_detected_utterances": sum(not any(min(end, ref_end) > max(start, ref_start)
+                                                  for ref_start, ref_end in annotations)
+                                             for start, end in intervals),
+        "missed_reference_intervals": sum(not any(min(end, ref_end) > max(start, ref_start)
+                                                 for start, end in intervals)
+                                            for ref_start, ref_end in annotations),
         "forced_split_count": forced_splits,
         "rejected_audio_ms": round(segmenter.rejected_samples / SR * 1000, 1),
         "onset_detection_latency_ms": onset_errors,

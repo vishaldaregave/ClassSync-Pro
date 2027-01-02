@@ -655,3 +655,28 @@ source. No live cloud request was made.
 - Deepgram Nova-3 and Faster-Whisper remain the ASR providers. Qwen 2.5 3B
   remains the study baseline. Phase 07B remains deferred with its isolated
   environment preserved.
+
+## Phase 09 - Classroom benchmark preparation
+
+- Added a private manifest and replay harness for consented classroom audio,
+  timed transcripts, speech intervals, language spans, speaker turns,
+  terminology, correction reviews and provider traces. Local runs use an
+  isolated ClassSync data directory. The Deepgram planner computes the
+  precise upload budget and cost estimate without contacting the provider.
+- No consented, annotated classroom corpus was available. Existing FLEURS
+  read speech and authored controls verified the local pipeline. The Hindi
+  read control failed strict-script comparison. A single synthetic glossary
+  run recovered one technical phrase and lost another. Neither result is a
+  classroom or cohort estimate.
+- Mocked 401, 503, timeout, disconnect and recovery cases were evaluated
+  locally. The in-buffer replay had zero gaps and duplicates. Intentional
+  buffer overflow left a 1,536-sample gap. The local Qwen workload retained
+  the existing model. Inspection confirmed the active Ollama package has
+  CPU backends only.
+- Verification passed with 190 backend tests, backend/evaluation
+  compilation, desktop/mobile type-checks and production builds, and Git
+  whitespace validation. See [CLASSROOM_BENCHMARK.md](CLASSROOM_BENCHMARK.md)
+  for methodology, actual control results and remaining inputs.
+- Production settings stayed unchanged. Phase 07B remains deferred.
+  Real classroom benchmarking awaits reviewed recordings and references.
+  Any Deepgram run awaits separate approval for the exact authorized excerpt.

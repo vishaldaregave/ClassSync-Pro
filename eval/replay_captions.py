@@ -1,8 +1,10 @@
 """Pace local PCM through the real caption WebSocket and check saved captions."""
 
 import argparse
+from collections import Counter
 import asyncio
 import copy
+import hashlib
 import json
 import math
 import os
@@ -64,6 +66,20 @@ def score_transcript(reference, hypothesis, terms=()):
     }
 
 
+def raw_segments(captions):
+    """Recover original utterances once even if one utterance became several caption rows."""
+    records = {}
+    for line in captions:
+        segments = line.get('source_segments') or [{
+            'start': line['start'], 'end': line['end'], 'raw_text': line.get('raw_segment_text') or line['text'],
+        }]
+        for item in segments:
+            text = item['raw_text']
+            key = (item['start'], item['end'], text)
+            records.setdefault(key, {'start': item['start'], 'end': item['end'], 'text': text})
+    return sorted(records.values(), key=lambda item: (item['start'], item['end']))
+
+
 def gpu_usage():
     try:
         result = subprocess.run(
@@ -94,13 +110,16 @@ async def replay(args, pcm, directory):
     replay_environment = {
         'RECORDS_DIR': directory,
         'EECLASS_DB_DSN': f'sqlite:///{Path(directory) / "accounts.db"}',
-        'ASR_MODE': 'auto',
+        'ASR_MODE': 'cloud' if args.backend == 'deepgram' else 'offline',
+        'STORAGE_BACKEND': 'local',
         'ASR_BACKEND': 'whisper',
         'ASR_DEVICE': args.device,
         'ASR_CPU_THREADS': '4',
         'ASR_CUDA_COMPUTE_TYPE': args.cuda_compute_type,
         'ASR_PREVIEW_MODE': args.preview_mode,
         'HF_HUB_OFFLINE': '1',
+        'HF_DATASETS_OFFLINE': '1',
+        'LLM_BASE_URL': 'http://127.0.0.1:11434/v1',
         'LLM_PROVIDER': 'ollama',
         'ALLOW_CROSS_BORDER_TRANSFER': 'false',
     }
@@ -111,7 +130,14 @@ async def replay(args, pcm, directory):
 
     original_load_config = service_server.load_config
     config = service_server.load_config()
-    config['asr']['mode'] = 'cloud' if args.backend == 'deepgram' else 'auto'
+    config['asr']['mode'] = replay_environment['ASR_MODE']
+    config['asr']['local_files_only'] = True
+    speaker_opt_in = getattr(args, 'speaker_opt_in', False)
+    config['speaker']['enabled'] = speaker_opt_in
+    if speaker_opt_in and args.backend != 'whisper':
+        raise ValueError('Replay speaker clustering is local only')
+    if getattr(args, 'glossary', None):
+        config['asr']['hotwords'] = args.glossary
     config['asr']['beam_size'] = args.beam_size
     for key, value in (
         ('threshold', args.vad_threshold),
@@ -132,12 +158,19 @@ async def replay(args, pcm, directory):
     server = service_server.App()
     server.loop = asyncio.get_running_loop()
     server.token = 'isolated-replay-token'
+    token = server.token
+    if speaker_opt_in:
+        from privacy import consent
+        email = 'benchmark-speaker@example.test'
+        token, _ = server.accounts.register(email, 'Isolated Benchmark', 'Benchmark-Isolated-2027!')
+        if not consent.record_consent(email, 'voiceprint', True):
+            raise RuntimeError('Unable to record consent in the isolated benchmark account')
     events = []
     active = np.flatnonzero(np.abs(pcm.astype('int32')) > 328)
-    if not active.size:
+    if not active.size and not getattr(args, 'bounded_scoring', False):
         raise ValueError('No signal above -40 dBFS in speech fixture')
-    first_audio = active[0] // 512 * .032
-    last_audio = (active[-1] // 512 + 1) * .032
+    first_audio = active[0] // 512 * .032 if active.size else 0
+    last_audio = (active[-1] // 512 + 1) * .032 if active.size else len(pcm) / 16000
     if args.backend == 'deepgram':
         replay_audio = np.concatenate((
             pcm,
@@ -162,12 +195,13 @@ async def replay(args, pcm, directory):
 
     try:
         async with TestClient(TestServer(server.build())) as client:
-            async with client.ws_connect('/ws?cid=bench', headers={'X-Token': server.token}) as ws:
+            async with client.ws_connect('/ws?cid=bench', headers={'X-Token': token}) as ws:
                 await until(ws, 'hello')
                 start_request = {'cmd': 'start', 'device': 'browser', 'title': 'Isolated evaluation',
                                  'model': args.model, 'backend': args.backend,
                                  'cloud_authorized': args.backend == 'deepgram',
-                                 'translate_from': args.source, 'translate_to': args.source}
+                                 'translate_from': args.source,
+                                 'translate_to': getattr(args, 'translation_target', None) or args.source}
                 if args.recognition_language:
                     start_request['recognition_language'] = args.recognition_language
                 await ws.send_json(start_request)
@@ -179,10 +213,24 @@ async def replay(args, pcm, directory):
                 process = psutil.Process()
                 process.cpu_percent(interval=None)
                 usage_samples = []
+                translation_depths = []
+                packet_ms = []
+                record_timeline = getattr(args, 'timeline', False)
+
+                async def sample_usage():
+                    while True:
+                        with session._translation_future_lock:
+                            translation_depths.append(len(session._translation_futures))
+                        usage_samples.append((worker.backlog, process.memory_info().rss,
+                                              psutil.virtual_memory().used,
+                                              process.cpu_percent(interval=None),
+                                              await asyncio.to_thread(gpu_usage)))
+                        await asyncio.sleep(.5)
+
 
                 async def receive():
                     while True:
-                        event = await ws.receive_json(timeout=40)
+                        event = await ws.receive_json()
                         events.append((time.perf_counter(), event))
                         if event['type'] == 'stopped':
                             return event
@@ -190,21 +238,24 @@ async def replay(args, pcm, directory):
                             raise RuntimeError(event['msg'])
 
                 reader = asyncio.create_task(receive())
+                monitor = asyncio.create_task(sample_usage())
                 generation = asyncio.create_task(generate_probe()) if args.ollama_probe else None
                 start = time.perf_counter()
                 try:
                     for index in range(args.repeats * packet_count):
+                        if reader.done():
+                            raise RuntimeError(f"Replay receiver stopped before packet {index}") from reader.exception()
                         await asyncio.sleep(max(0, start + index * .032 - time.perf_counter()))
                         offset = index % packet_count * 512
+                        if record_timeline:
+                            packet_ms.append(round((time.perf_counter() - start) * 1000, 3))
                         await ws.send_bytes(fixture[offset:offset + 512].tobytes())
-                        if index % 8 == 0:
-                            usage_samples.append((worker.backlog, process.memory_info().rss,
-                                                  psutil.virtual_memory().used,
-                                                  process.cpu_percent(interval=None), gpu_usage()))
                     await ws.send_json({'cmd': 'stop'})
-                    stopped = await reader
+                    stopped = await asyncio.wait_for(reader, timeout=60)
                     ollama = await generation if generation is not None else None
                 finally:
+                    monitor.cancel()
+                    await asyncio.gather(monitor, return_exceptions=True)
                     if not reader.done():
                         reader.cancel()
                         await asyncio.gather(reader, return_exceptions=True)
@@ -222,7 +273,7 @@ async def replay(args, pcm, directory):
         def projection(records):
             return [tuple(record.get(key) for key in fields) for record in records]
 
-        if (not saved and not args.reference) or projection(event for _, event in lines) != projection(saved):
+        if (not saved and not (args.reference or getattr(args, 'bounded_scoring', False))) or projection(event for _, event in lines) != projection(saved):
             raise RuntimeError(f'Live/persisted caption mismatch: {len(lines)} live, {len(saved)} saved')
         if any(left['start'] > right['start'] or left['id'] >= right['id'] for left, right in zip(saved, saved[1:])):
             raise RuntimeError('Caption order or identifiers are invalid')
@@ -242,13 +293,12 @@ async def replay(args, pcm, directory):
         timings = {stage: stats([line['timing_ms'][stage] for line in saved if stage in line.get('timing_ms', {})])
                    for stage in stages}
         accuracy = None
-        if args.reference:
+        if args.reference and not getattr(args, 'bounded_scoring', False):
             reference = ' '.join([normalize(args.reference.read_text(encoding='utf-8-sig'))] * args.repeats)
             if not reference:
                 raise ValueError('Reference transcript must not be blank')
             caption = ' '.join(line['text'] for line in saved)
-            raw_caption = ' '.join(
-                line.get('raw_segment_text') or line['text'] for line in saved)
+            raw_caption = ' '.join(item['text'] for item in raw_segments(saved))
             terms = [normalize(term) for term in config['asr'].get('terms', [])]
             terms = sorted(set(term for term in terms if term))
             raw_score = score_transcript(reference, raw_caption, terms)
@@ -275,6 +325,29 @@ async def replay(args, pcm, directory):
             if signature in signatures:
                 duplicate_captions += 1
             signatures.add(signature)
+        timeline = {}
+        translated = Path(stopped['dir']) / 'translation_status.json'
+        statuses = json.loads(translated.read_text(encoding='utf-8')) if translated.is_file() else {}
+        translations_path = Path(stopped['dir']) / 'translations.json'
+        translations = json.loads(translations_path.read_text(encoding='utf-8')) if translations_path.is_file() else {}
+        status_counts = Counter(value['status'] for key, value in statuses.items() if key not in translations)
+        if translations:
+            status_counts['ready'] = len(translations)
+        final_delivered = {event['id']: stamp for stamp, event in lines}
+        translation_ms = [(stamp - final_delivered[event['id']]) * 1000 for stamp, event in events
+                          if event['type'] == 'line_translation' and event['id'] in final_delivered]
+        if record_timeline:
+            timeline = {
+                'annotations_clock': 'pcm_sample_time',
+                'packet_samples': 512,
+                'sent_packet_ms': packet_ms,
+                'translations': translations,
+                'translation_statuses': statuses,
+                'finals': [{**line, 'delivered_ms': round((stamp - start) * 1000, 3)}
+                           for (stamp, _), line in zip(lines, saved)],
+                'interim_ms': [round((stamp - start) * 1000, 3) for stamp, event in events
+                               if event['type'] == 'partial' and event.get('text', '').strip()],
+            }
         return {'requested_backend': args.backend, 'active_provider': session.active_provider,
                 'device_at_start': device, 'device_at_end': getattr(backend, 'device', None),
                 'compute_type_at_end': getattr(backend, 'compute_type', None),
@@ -305,10 +378,10 @@ async def replay(args, pcm, directory):
                     'rejected_samples': session.seg.rejected_samples,
                     'trimmed_samples': session.seg.trimmed_samples,
                 } if session.seg is not None else None),
-                'sampled_max_asr_queue_depth': max(sample[0] for sample in usage_samples),
-                'sampled_peak_replay_rss_mib': round(max(sample[1] for sample in usage_samples) / 2**20, 1),
-                'sampled_peak_system_used_mib': round(max(sample[2] for sample in usage_samples) / 2**20, 1),
-                'sampled_peak_process_cpu_percent': max(sample[3] for sample in usage_samples),
+                'sampled_max_asr_queue_depth': max((sample[0] for sample in usage_samples), default=None),
+                'sampled_peak_replay_rss_mib': round(max((sample[1] for sample in usage_samples), default=process.memory_info().rss) / 2**20, 1),
+                'sampled_peak_system_used_mib': round(max((sample[2] for sample in usage_samples), default=psutil.virtual_memory().used) / 2**20, 1),
+                'sampled_peak_process_cpu_percent': max((sample[3] for sample in usage_samples), default=None),
                 'sampled_peak_gpu_utilization_percent': max((sample[0] for sample in gpu_samples), default=None),
                 'sampled_peak_gpu_memory_mib': max((sample[1] for sample in gpu_samples), default=None),
                 'deepgram_audio_submitted_seconds': (
@@ -325,7 +398,16 @@ async def replay(args, pcm, directory):
                 'partial_samples': len(partial_ms), 'onset_to_first_partial_ws_ms': stats(partial_ms),
                 'final_samples': len(finalize_ms), 'signal_end_to_last_caption_ws_ms': stats(finalize_ms),
                 'timing_ms': timings,
-                'lines_with_highlights': sum(bool(line.get('highlight_spans')) for line in saved)}
+                'lines_with_highlights': sum(bool(line.get('highlight_spans')) for line in saved),
+                'resource_sample_count': len(usage_samples),
+                'speaker_clustering_enabled': session.spk.enabled,
+                'translation': {
+                    'target': getattr(args, 'translation_target', None),
+                    'final_status_counts': dict(status_counts),
+                    'caption_to_translation_ws_ms': stats(translation_ms),
+                    'sampled_max_outstanding': max(translation_depths, default=None),
+                },
+                **({'timeline': timeline} if record_timeline else {})}
     finally:
         service_server.load_config = original_load_config
         for key, value in previous_environment.items():
@@ -344,7 +426,7 @@ def main():
     parser.add_argument('--cuda-compute-type', choices=('int8_float16', 'float16'), default='int8_float16')
     parser.add_argument('--require-cuda', action='store_true')
     parser.add_argument('--source', choices=('en', 'hi', 'mr'), default='en')
-    parser.add_argument('--recognition-language', choices=('classroom', 'en', 'hi', 'mr'))
+    parser.add_argument('--recognition-language', choices=('classroom', 'en', 'en-IN', 'hi', 'mr', 'mixed'))
     parser.add_argument('--reference', type=Path, help='Score persisted captions against a matching UTF-8 reference')
     parser.add_argument('--preview-mode', choices=('auto', 'adaptive', 'on', 'off'), default='auto')
     parser.add_argument('--beam-size', type=int, default=2)
@@ -359,8 +441,22 @@ def main():
                         help='Required for a Deepgram replay; sends fixture audio to the configured region')
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--gap', type=float, default=4.0)
+    parser.add_argument('--output', type=Path, help='Write raw JSON to a new private artifact')
+    parser.add_argument('--expected-sha256', help='Refuse to replay audio whose file hash differs')
+    parser.add_argument('--expected-sent-samples', type=int, help='Refuse a cloud replay with a different sample budget')
+    parser.add_argument('--timeline', action='store_true', help='Include private timestamped caption and packet traces')
     parser.add_argument('--ollama-probe', action='store_true', help='Overlap local generation from a fixed synthetic prompt')
     args = parser.parse_args()
+    digest = None
+    if args.expected_sha256 or args.timeline:
+        with args.wav.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        if args.expected_sha256 and digest != args.expected_sha256:
+            parser.error('The fixture SHA-256 does not match the approved file')
+    if args.expected_sent_samples is not None and args.backend != 'deepgram':
+        parser.error('--expected-sent-samples is only valid for Deepgram')
+    if args.output and (args.output.exists() or not args.output.parent.is_dir()):
+        parser.error('Output must be a new file in an existing directory')
     samples, rate = soundfile.read(args.wav, dtype='float32')
     if (rate != 16000 or samples.ndim != 1 or not samples.size or args.repeats < 1
             or args.gap < 1 or not 1 <= args.beam_size <= 10):
@@ -377,7 +473,10 @@ def main():
             parser.error('Deepgram replay requires --authorize-cloud')
         if args.repeats != 1:
             parser.error('Deepgram replay is limited to one pass')
-        sent_seconds = (len(samples) + round(args.gap * 16000)) / 16000
+        sent_samples = len(samples) + round(args.gap * 16000)
+        if args.expected_sent_samples is not None and args.expected_sent_samples != sent_samples:
+            parser.error('The replay sample budget does not match the approved duration')
+        sent_seconds = sent_samples / 16000
         if sent_seconds > MAX_CLOUD_SECONDS:
             parser.error(f'Deepgram replay audio is capped at {MAX_CLOUD_SECONDS} seconds')
     elif args.authorize_cloud:
@@ -386,7 +485,16 @@ def main():
         parser.error('CUDA requirements apply only to local Faster-Whisper replays')
     pcm = np.rint(np.clip(samples * 32768, -32768, 32767)).astype('<i2')
     with tempfile.TemporaryDirectory(prefix='classsync-replay-', ignore_cleanup_errors=True) as directory:
-        print(json.dumps(asyncio.run(replay(args, pcm, directory)), indent=2))
+        result = asyncio.run(replay(args, pcm, directory))
+        if args.timeline:
+            result["audio_sha256"] = digest
+            result["provider"] = args.backend
+        if args.output:
+            with args.output.open('x', encoding='utf-8') as handle:
+                json.dump(result, handle, indent=2, ensure_ascii=False)
+                handle.write('\n')
+        else:
+            print(json.dumps(result, indent=2))
 
 
 if __name__ == '__main__':
