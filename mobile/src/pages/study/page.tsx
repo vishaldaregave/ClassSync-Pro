@@ -1,13 +1,13 @@
 import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { useSessions, useStudy } from '@/hooks/useRecords';
+import { useSessions, useStudy, type Flashcard as StudyCard, type QuizItem } from '@/hooks/useRecords';
 
 type Mode = 'flashcards' | 'quiz';
 
 export default function StudyPage() {
   const [params] = useSearchParams();
   const { sessions, loading: sessLoading } = useSessions();
-  const { data, loading, error, generate, clear } = useStudy();
+  const { data, loading, error, generate, clear, progress, cancel } = useStudy();
 
   const [sid, setSid] = useState<string>(params.get('sid') || '');
   const [mode, setMode] = useState<Mode>('flashcards');
@@ -17,12 +17,12 @@ export default function StudyPage() {
     if (!sid && sessions.length > 0) setSid(sessions[0].sid);
   }, [sessions, sid]);
 
-  const run = (m: Mode) => {
+  useEffect(() => {
     if (!sid) return;
-    setMode(m);
-    clear();
-    generate(sid, m);
-  };
+    const controller = new AbortController();
+    void generate(sid, mode, true, controller.signal);
+    return () => controller.abort();
+  }, [sid, mode, generate]);
 
   return (
     <div className="min-h-full bg-background-50">
@@ -43,6 +43,7 @@ export default function StudyPage() {
           ) : (
             <select
               value={sid}
+              disabled={loading}
               onChange={(e) => { setSid(e.target.value); clear(); }}
               className="w-full mt-1 px-3 py-2.5 rounded-xl bg-background-50 border border-background-200 text-sm text-foreground-800 focus:outline-none focus:border-accent-400"
             >
@@ -56,7 +57,7 @@ export default function StudyPage() {
         {/* Mode switch */}
         <div className="grid grid-cols-2 gap-3 mb-5">
           <button
-            onClick={() => run('flashcards')}
+            onClick={() => { if (mode !== 'flashcards') { clear(); setMode('flashcards'); } }}
             disabled={!sid || loading}
             className={`flex items-center justify-center gap-2 py-3 rounded-xl text-sm font-medium transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer ${
               mode === 'flashcards' ? 'bg-accent-500 text-background-50' : 'bg-background-100 text-foreground-600 hover:bg-background-200'
@@ -65,7 +66,7 @@ export default function StudyPage() {
             <i className="ri-stack-line"></i>Flashcards
           </button>
           <button
-            onClick={() => run('quiz')}
+            onClick={() => { if (mode !== 'quiz') { clear(); setMode('quiz'); } }}
             disabled={!sid || loading}
             className={`flex items-center justify-center gap-2 py-3 rounded-xl text-sm font-medium transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer ${
               mode === 'quiz' ? 'bg-accent-500 text-background-50' : 'bg-background-100 text-foreground-600 hover:bg-background-200'
@@ -74,12 +75,20 @@ export default function StudyPage() {
             <i className="ri-question-answer-line"></i>Self-test
           </button>
         </div>
+        <div className="flex flex-wrap items-center gap-3 mb-4">
+          <button type="button" disabled={!sid || loading} className="text-sm underline disabled:opacity-50"
+            onClick={() => void generate(sid, mode)}>{mode === 'flashcards' ? 'Generate flashcards' : 'Generate self-test'}</button>
+          {loading && <button type="button" className="text-sm underline" onClick={cancel}>Cancel generation</button>}
+          {!!progress?.requested && <span role="status" className="text-xs text-foreground-500">
+            {progress.accepted} of {progress.requested} accepted {progress.status === 'partial' ? '(partial result)' : ''}
+          </span>}
+        </div>
 
         {/* Loading */}
         {loading && (
           <div className="flex flex-col items-center py-16">
             <i className="ri-loader-4-line animate-spin text-accent-500 text-2xl"></i>
-            <p className="text-xs text-foreground-400 mt-2">AI is generating study questions...</p>
+            <p className="text-xs text-foreground-400 mt-2">Preparing study materials…</p>
           </div>
         )}
 
@@ -100,7 +109,7 @@ export default function StudyPage() {
               <i className="ri-brain-line text-primary-600 text-2xl"></i>
             </div>
             <p className="text-sm text-foreground-400 max-w-xs leading-relaxed">
-              Select a session above, then tap "Flashcards" or "Self-test" to let AI generate study materials.
+              Select a session and study mode, then choose Generate to create new materials.
             </p>
           </div>
         )}
@@ -119,19 +128,19 @@ export default function StudyPage() {
   );
 }
 
-function FlashcardDeck({ cards }: { cards: { front: string; back: string; ts: string }[] }) {
+function FlashcardDeck({ cards }: { cards: StudyCard[] }) {
   if (!cards || cards.length === 0) {
     return <p className="text-sm text-foreground-400 text-center py-8">This session has not generated flashcards yet.</p>;
   }
   return (
     <div className="space-y-3">
       <p className="text-xs text-foreground-400">{cards.length} cards total · Tap to flip</p>
-      {cards.map((c, i) => <Flashcard key={i} card={c} />)}
+      {cards.map((c, i) => <Flashcard key={c.id ?? i} card={c} />)}
     </div>
   );
 }
 
-function Flashcard({ card }: { card: { front: string; back: string; ts: string } }) {
+function Flashcard({ card }: { card: StudyCard }) {
   const [flipped, setFlipped] = useState(false);
   return (
     <button
@@ -146,24 +155,25 @@ function Flashcard({ card }: { card: { front: string; back: string; ts: string }
       <p className="text-sm text-foreground-800 leading-relaxed whitespace-pre-wrap">
         {flipped ? card.back : card.front}
       </p>
+      {card.topic && <p className="text-xs text-foreground-500 mt-2">{card.topic} · {card.difficulty}</p>}
       {!flipped && <p className="text-[11px] text-foreground-300 mt-2">Tap to reveal answer</p>}
     </button>
   );
 }
 
-function QuizList({ items }: { items: { question: string; options: string[]; answer: number; why: string; ts: string }[] }) {
+function QuizList({ items }: { items: QuizItem[] }) {
   if (!items || items.length === 0) {
     return <p className="text-sm text-foreground-400 text-center py-8">This session has not generated a self-test yet.</p>;
   }
   return (
     <div className="space-y-4">
       <p className="text-xs text-foreground-400">{items.length} questions total</p>
-      {items.map((q, i) => <QuizItemCard key={i} item={q} index={i} />)}
+      {items.map((q, i) => <QuizItemCard key={q.id ?? i} item={q} index={i} />)}
     </div>
   );
 }
 
-function QuizItemCard({ item, index }: { item: { question: string; options: string[]; answer: number; why: string; ts: string }; index: number }) {
+function QuizItemCard({ item, index }: { item: QuizItem; index: number }) {
   const [picked, setPicked] = useState<number | null>(null);
   const answered = picked !== null;
   return (

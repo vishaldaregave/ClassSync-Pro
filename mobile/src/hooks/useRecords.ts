@@ -95,11 +95,21 @@ export interface SearchResponse {
 }
 
 export interface StudyResponse {
+  generation?: StudyGeneration;
   flashcards: Flashcard[];
   quiz: QuizItem[];
 }
 
+export interface StudyGeneration {
+  requested: number;
+  accepted: number;
+  status: 'running' | 'partial' | 'complete' | 'failed' | 'cancelled';
+}
+
 export interface Flashcard {
+  id?: string;
+  topic?: string;
+  difficulty?: string;
   front: string;
   back: string;
   ts: string;
@@ -107,6 +117,9 @@ export interface Flashcard {
 }
 
 export interface QuizItem {
+  id?: string;
+  topic?: string;
+  difficulty?: string;
   question: string;
   options: string[];
   answer: number;
@@ -263,24 +276,45 @@ export function useStudy() {
   const [data, setData] = useState<StudyResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [progress, setProgress] = useState<StudyGeneration | null>(null);
+  const [job, setJob] = useState<string | null>(null);
 
-  const generate = useCallback(async (sid: string, mode: 'flashcards' | 'quiz') => {
+  const generate = useCallback(async (sid: string, mode: 'flashcards' | 'quiz', cachedOnly = false, signal?: AbortSignal) => {
     setLoading(true);
     setError('');
+    const jobId = cachedOnly ? null : Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (value) => value.toString(16).padStart(2, '0')).join('');
+    const path = `/api/study/jobs/${jobId}`;
+    setJob(jobId);
+    setProgress(null);
+    let active = true;
+    const timer = jobId ? window.setInterval(() => {
+      void apiFetch<StudyGeneration>(path).then((status) => { if (active) setProgress(status); }).catch(() => {});
+    }, 1500) : undefined;
     try {
       const res = await apiFetch<StudyResponse>('/api/study', {
         method: 'POST',
-        body: JSON.stringify({ sid, mode }),
+        signal,
+        body: JSON.stringify({ sid, mode, cached_only: cachedOnly, refresh: !cachedOnly, job_id: jobId }),
       });
-      setData(res);
+      if (!signal?.aborted) {
+        if (res.generation?.status !== 'cancelled') setData(res);
+        setProgress(res.generation ?? null);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Generation failed');
+      if (!signal?.aborted) setError(e instanceof Error ? e.message : 'Generation failed');
     } finally {
-      setLoading(false);
+      active = false;
+      window.clearInterval(timer);
+      setJob(null);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
-  return { data, loading, error, generate, clear: () => setData(null) };
+  const cancel = useCallback(() => {
+    if (job) void apiFetch(`/api/study/jobs/${job}`, { method: 'DELETE' }).catch(() => {});
+  }, [job]);
+  return { data, loading, error, generate, progress, cancel, clear: () => setData(null) };
 }
 
 // Ask (chat with context)

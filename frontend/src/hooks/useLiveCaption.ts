@@ -131,6 +131,15 @@ export interface LiveStatus {
   lines: number;
   speakers: SpeakerStat[];
   dir?: string;
+  active_provider?: string;
+  provider_state?: string | null;
+  provider_error?: string;
+}
+
+export interface SummaryEvidenceSection {
+  first_line_id: number;
+  last_line_id: number;
+  evidence: { line_id: number; ts: string; start: number; quote: string }[];
 }
 
 export interface AiSummary {
@@ -140,6 +149,9 @@ export interface AiSummary {
   exam_hints?: string[];
   questions?: string[];
   corrections?: string[];
+  action_items?: string[];
+  revision_questions?: (string | { question: string })[];
+  evidence_sections?: SummaryEvidenceSection[];
 }
 
 export interface StartOptions {
@@ -153,6 +165,7 @@ export interface StartOptions {
   courseId?: string | null;
   /** Recognition model: 'sensevoice'/'paraformer'=full-sentence; 'stream'=streaming (zipformer, words appear as you speak); 'shanghainese'=Regional dialect (wenet_ctc); 'aliyun'=Aliyun Mandarin; 'aliyun_wu'=Aliyun Shanghainese */
   model?: ASRModelType | string;
+  cloudAuthorized?: boolean;
   /** AI real-time correction: after text appears, let DeepSeek asynchronously fix homophone typos */
   aiCorrect?: boolean;
   /** AI smart sentence segmentation: let DeepSeek merge VAD fragments into complete sentences by meaning (full-sentence mode only) */
@@ -161,6 +174,7 @@ export interface StartOptions {
   separateMulti?: boolean;
   /** Live translation subtitles: source and target language codes; off when from === to */
   translateFrom?: string;
+  recognitionLanguage?: string;
   translateTo?: string;
   /** Selected subject tags (Advanced Math/College Physics…), giving the AI correction/translation subject context */
   subjects?: string[];
@@ -670,7 +684,10 @@ export function useLiveCaption() {
               l.id === m.id
                 ? {
                     ...l,
-                    ...(m.text != null ? { text: m.text as string, aiFixed: true } : {}),
+                    ...(m.text != null ? {
+                      text: m.text as string, aiFixed: true,
+                      highlight_spans: (m.highlight_spans as CaptionLine['highlight_spans']) ?? [],
+                    } : {}),
                     ...(m.kind !== undefined ? { kind: m.kind as 'key' | 'define' | null } : {}),
                   }
                 : l
@@ -700,6 +717,9 @@ export function useLiveCaption() {
               lines: (m.lines as number) ?? 0,
               speakers: (m.speakers as SpeakerStat[]) ?? [],
               dir: m.dir as string,
+              active_provider: m.active_provider as string,
+              provider_state: m.provider_state as string | null,
+              provider_error: m.provider_error as string,
             });
           }
           break;
@@ -855,9 +875,11 @@ export function useLiveCaption() {
         vad: SENS[opts.sensitivity ?? 'high'],
         backend,
         streaming,
+        cloud_authorized: opts.cloudAuthorized === true,
         ai_correct: !!opts.aiCorrect,
         smart_seg: opts.smartSeg !== false,   // AI smart sentence segmentation (on by default)
         separate_multi: !!opts.separateMulti, // experimental: split simultaneous speakers via GPU separation
+        recognition_language: opts.recognitionLanguage || undefined,
         translate_from: opts.translateFrom ?? 'en',   // live translation source language
         translate_to: opts.translateTo ?? 'en',       // live translation target language; off when equal
         subjects: opts.subjects ?? [],        // Selected subject tags

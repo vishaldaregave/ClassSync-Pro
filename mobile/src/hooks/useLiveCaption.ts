@@ -33,7 +33,7 @@ export interface CaptionLine {
   speaker_id: number;
   text: string;
   kind: 'key' | 'define' | null;
-  highlight_spans?: { start: number; end: number; text: string; reason: string }[];
+  highlight_spans?: { start: number; end: number; text: string; reason: string; category?: string; score?: number }[];
   new_para: boolean;
   aiFixed?: boolean;
   translation?: string;
@@ -54,6 +54,9 @@ export interface LiveStatus {
   lines: number;
   speakers: SpeakerStat[];
   dir?: string;
+  active_provider?: string;
+  provider_state?: string | null;
+  provider_error?: string;
 }
 
 export interface AiSummary {
@@ -68,11 +71,13 @@ export interface AiSummary {
 export interface StartOptions {
   title?: string | null;
   sensitivity?: 'std' | 'high' | 'max';
-  model?: 'whisper' | 'indicconformer' | 'sensevoice' | 'paraformer' | 'stream' | 'aliyun' | 'aliyun_wu' | 'aliyun_multi';
+  model?: 'whisper' | 'indicconformer' | 'sensevoice' | 'paraformer' | 'stream' | 'aliyun' | 'aliyun_wu' | 'aliyun_multi' | 'deepgram';
+  cloudAuthorized?: boolean;
   aiCorrect?: boolean;
   smartSeg?: boolean;
   /** Live translation: source (Transcript) and target (Translation) language codes; off when equal */
   translateFrom?: string;
+  recognitionLanguage?: string;
   translateTo?: string;
   subjects?: string[];
   appendSid?: string | null;
@@ -409,7 +414,10 @@ function useLiveCaptionState(enabled: boolean) {
         case 'line_update':
           setLines((prev) => prev.map((l) => l.id === m.id ? {
             ...l,
-            ...(m.text != null ? { text: m.text as string, aiFixed: true } : {}),
+            ...(m.text != null ? {
+              text: m.text as string, aiFixed: true,
+              highlight_spans: (m.highlight_spans as CaptionLine['highlight_spans']) ?? [],
+            } : {}),
             ...(m.kind !== undefined ? { kind: m.kind as 'key' | 'define' | null } : {}),
           } : l));
           break;
@@ -430,6 +438,9 @@ function useLiveCaptionState(enabled: boolean) {
               lines: (m.lines as number) ?? 0,
               speakers: (m.speakers as SpeakerStat[]) ?? [],
               dir: m.dir as string,
+              active_provider: m.active_provider as string,
+              provider_state: m.provider_state as string | null,
+              provider_error: m.provider_error as string,
             });
           }
           break;
@@ -522,8 +533,10 @@ function useLiveCaptionState(enabled: boolean) {
       vad: SENS[opts.sensitivity ?? 'high'],
       backend,
       streaming: model === 'stream',
+      cloud_authorized: opts.cloudAuthorized === true,
       ai_correct: !!opts.aiCorrect,
       smart_seg: opts.smartSeg !== false,
+      recognition_language: opts.recognitionLanguage || undefined,
       translate_from: opts.translateFrom ?? 'en',   // live translation source (Transcript)
       translate_to: opts.translateTo ?? 'hi',       // live translation target (Translation); off when equal
       subjects: opts.subjects ?? [],

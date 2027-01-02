@@ -64,6 +64,7 @@ def _format_path(path: str) -> str:
     path = path.replace("{id}", "test_id")
     path = path.replace("{cid}", "test_cid")
     path = path.replace("{sid}", "test_sid")
+    path = path.replace("{job_id}", "0" * 32)
     path = path.replace("{file}", "test.txt")
     path = path.replace("{shot}", "0")
     path = path.replace("{school}", "test_school")

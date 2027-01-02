@@ -43,6 +43,9 @@ export interface Shot {
 }
 
 export interface Flashcard {
+  id?: string;
+  topic?: string;
+  difficulty?: string;
   front: string;
   back: string;
   ts: string;
@@ -50,6 +53,9 @@ export interface Flashcard {
 }
 
 export interface QuizItem {
+  id?: string;
+  topic?: string;
+  difficulty?: string;
   question: string;
   options: string[];
   answer: number;
@@ -63,6 +69,17 @@ export interface AskCite {
   ts: string;
   start: number;
   text: string;
+}
+
+export interface StudyGeneration {
+  requested: number;
+  accepted: number;
+  status: 'running' | 'partial' | 'complete' | 'failed' | 'cancelled';
+}
+
+export interface StudyOptions {
+  signal: AbortSignal;
+  onProgress: (progress: StudyGeneration) => void;
 }
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -207,11 +224,27 @@ export function useLibrary() {
   );
 
   const study = useCallback(
-    (sid: string, mode: 'flashcards' | 'quiz', title?: string) =>
-      api<{ flashcards?: Flashcard[]; quiz?: QuizItem[] }>('/api/study', {
-        method: 'POST',
-        body: JSON.stringify({ sid, mode, title }),
-      }),
+    async (sid: string, mode: 'flashcards' | 'quiz', title?: string, cachedOnly = false, options?: StudyOptions) => {
+      const jobId = options && Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        (value) => value.toString(16).padStart(2, '0')).join('');
+      const path = `/api/study/jobs/${jobId}`;
+      const cancel = () => { void api(path, { method: 'DELETE' }).catch(() => {}); };
+      options?.signal.addEventListener('abort', cancel, { once: true });
+      const timer = jobId ? window.setInterval(() => {
+        void api<StudyGeneration>(path).then((progress) => {
+          if (!options?.signal.aborted) options?.onProgress(progress);
+        }).catch(() => {});
+      }, 1500) : undefined;
+      try {
+        return await api<{ flashcards?: Flashcard[]; quiz?: QuizItem[]; generation?: StudyGeneration }>('/api/study', {
+          method: 'POST',
+          body: JSON.stringify({ sid, mode, title, cached_only: cachedOnly, refresh: !cachedOnly, job_id: jobId }),
+        });
+      } finally {
+        window.clearInterval(timer);
+        options?.signal.removeEventListener('abort', cancel);
+      }
+    },
     []
   );
 

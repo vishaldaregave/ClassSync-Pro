@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useState } from 'react';
 import { SERVICE_ORIGIN, getToken, authFailed } from '@/hooks/useLiveCaption';
+import type { SummaryEvidenceSection } from '@/hooks/useLiveCaption';
 import type { Syllabus } from '@/lib/exportSyllabus';
 import { t, getLang } from '@/lib/i18n';
 
@@ -57,7 +58,7 @@ export interface ScheduleEvent {
 export interface CourseSummary {
   summary: string;
   key_points: string[];
-  chapters: { title: string; points: string[] }[];
+  chapters: { title: string; points: string[]; refs?: ExamRef[] }[];
   sessions?: number;
   at?: string;
   error?: string;
@@ -90,6 +91,10 @@ export interface MockQuestion {
   question: string;
   answer: string;
   point?: string;
+  why?: string;
+  difficulty?: string;
+  marks?: number;
+  source?: { sid?: string; ts?: string; source_type: string; label?: string; quote: string };
 }
 export interface CourseMock {
   questions: MockQuestion[];
@@ -98,9 +103,11 @@ export interface CourseMock {
   error?: string;
   no_transcript?: boolean;
   ai_only?: boolean;
+  practice_only?: boolean;
 }
 
 export interface SavedSummary {
+  evidence_sections?: SummaryEvidenceSection[];
   summary?: string;
   key_points?: string[];
   corrections?: string[];

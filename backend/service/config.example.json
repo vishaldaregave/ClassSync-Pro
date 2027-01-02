@@ -47,8 +47,11 @@
   },
   "deepgram": {
    "enabled": false,
-   "model": "nova-2",
-   "api_key": ""
+   "model": "nova-3",
+   "endpoint": "wss://api.in.deepgram.com/v1/listen",
+   "max_audio_seconds": 5400,
+   "endpointing_ms": 450,
+   "max_keyterms": 24
   },
   "sensevoice": {
    "model_dir": "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
@@ -69,6 +72,9 @@
   },
   "model": "small",
   "device": "auto",
+  "cuda_compute_type": "int8_float16",
+  "max_pending_segments": 8,
+  "preview_mode": "auto",
   "local_files_only": true,
   "compute_type": "int8",
   "cpu_threads": 8,

@@ -12,13 +12,16 @@ keep saving to disk -- no more "the plugin died and the whole class was wasted".
 Start:  ..\scripts\start.ps1
 """
 import asyncio
+import hashlib
 import json
 import os
 import re
 import secrets
 import ssl
 import sys
+import tempfile
 import threading
+import unicodedata
 
 if sys.stdout is None:
     try:
@@ -48,7 +51,7 @@ import audio as audio_mod
 from vad import Segmenter
 from asr import ASRWorker
 from speaker import SpeakerID, VOICEPRINT_THRESHOLD
-from highlight import Highlighter
+from highlight import Highlighter, rematch_spans
 import greek
 from recorder import Recorder
 try:
@@ -165,6 +168,18 @@ def ts(sec):
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
+def configure_whisper_language(asr_config, request):
+    recognition = request.get("recognition_language")
+    if recognition in ("en", "hi", "mr", "classroom"):
+        asr_config["language"] = recognition
+        return
+    legacy_source = request.get("translate_from")
+    if legacy_source == "hi-Latn":
+        asr_config["language"] = "classroom"
+    elif legacy_source in ("zh", "en", "fr", "de", "it", "ja", "ko", "es", "ru", "hi", "mr"):
+        asr_config["language"] = legacy_source
+
+
 class Session:
     """One class session."""
 
@@ -212,6 +227,9 @@ class Session:
         self._stopping = False       # shutdown in progress: do not submit new futures to pools
         self._pump_thread = None
         self._partial_busy = False
+        self._preview_visible = False
+        self._partial_epoch = 0
+        self._partial_lock = threading.Lock()
         self._last_partial_t = 0.0
         self._last_partial_samples = 0
         self._emit_lock = threading.Lock()   # serialize emission (worker thread vs stop thread)
@@ -222,7 +240,7 @@ class Session:
         # two mutually exclusive paths: streaming (the model segments as it listens) or VAD segmentation + whole-sentence recognition
         self.streaming = (not cfg["asr"].get("force_offline")) and (
             (bool(cfg["asr"].get("streaming")) and cfg["asr"].get("backend") == "zipformer")
-            or cfg["asr"].get("backend") in ("aliyun_gummy", "aliyun_paraformer"))   # continuous streaming cloud recognizers; force_offline (overlap separation) drops back to per-segment recognition with the same model
+            or cfg["asr"].get("backend") in ("aliyun_gummy", "aliyun_paraformer", "deepgram"))   # continuous streaming cloud recognizers; force_offline drops back to per-segment recognition
         # Regional dialect backend: auto-translate dialect output to standard subtitles
         self.translate_wu = cfg["asr"].get("backend") == "wenet_ctc"
         self.seg = None if self.streaming else Segmenter(cfg)
@@ -369,6 +387,7 @@ class Session:
         # vocabulary (cloud_hotwords.py) -- that biases recognition itself, which matters most under an accent
         a.pop("_cloud_hotwords", None)
         words = hotwords + subject + list(a.get("terms") or []) + learned
+        a["_deepgram_keyterms"] = subject + hotwords + list(a.get("terms") or []) + learned
         if a.get("greek_symbols", True):
             words += greek.spoken_names()
         if a.get("cloud_hotwords", True) and words:
@@ -406,7 +425,8 @@ class Session:
         except Exception:
             pass
         _ds_shared = DeepSeek(self.cfg)
-        _ds_alive = _ds_shared.ready and _ds_shared.is_reachable()
+        wants_llm = self.ai_correct or self.smart_seg or self.translate_wu or self.translate_from != self.translate_to
+        _ds_alive = wants_llm and _ds_shared.is_reachable()
         if self.ai_correct and _ds_alive:
             self.corrector = _ds_shared
             self.correct_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="aicorrect")
@@ -424,7 +444,7 @@ class Session:
                 self.cfg,
                 on_partial=lambda t: self.emit({"type": "partial", "text": t}),
                 provider_name=backend_choice,
-                language=self.translate_from or self.cfg["asr"].get("language", "en-IN"),
+                language=self.cfg["asr"].get("language", self.translate_from or "classroom"),
             )
             load_s = self.sasr.load_s
         else:
@@ -616,9 +636,11 @@ class Session:
             threading.Thread(target=_rc, daemon=True).start()
         return res, meta
 
-    def _emit_partial_async(self, audio_snap):
+    def _emit_partial_async(self, audio_snap, epoch):
         try:
-            txt = self.asr.transcribe_preview(audio_snap)
+            txt = self.asr.transcribe_preview(
+                audio_snap, is_current=lambda: (epoch == self._partial_epoch and self.running
+                                                and not self.paused and not self._stopping))
             if txt and self.running and not self._stopping and not self.paused and getattr(self.seg, "speaking", False):
                 if self.tfix is not None:
                     _, txt, _ = self.tfix.fix(txt)
@@ -627,8 +649,11 @@ class Session:
                 if self.cfg["asr"].get("greek_symbols", True):
                     txt, _ = greek.normalize(txt)
                 txt = (txt or "").strip()
-                if txt and getattr(self.seg, "speaking", False):
-                    self.emit({"type": "partial", "text": txt})
+                with self._partial_lock:
+                    if (txt and epoch == self._partial_epoch and self.running and not self._stopping and not self.paused
+                            and getattr(self.seg, "speaking", False)):
+                        self._preview_visible = True
+                        self.emit({"type": "partial", "text": txt})
         finally:
             self._partial_busy = False
 
@@ -642,50 +667,62 @@ class Session:
             if self.paused:
                 continue
             self.rec.write_audio(frame)
+            was_speaking = not self.streaming and self.seg.speaking
             try:
                 utt = (self.sasr or self.seg).push(frame)
             except Exception as e:
                 self._on_status(f"{'Streaming ASR' if self.streaming else 'VAD'} error: {e}")
                 continue
             if utt is not None:
-                self._last_partial_samples = 0
-                self._last_partial_t = 0.0
                 self._dispatch(utt)
+            elif was_speaking and not self.seg.speaking:
+                self._invalidate_preview()
             elif not self.streaming and self.sepworker is None and self.seg is not None and self.seg.speaking:
-                n_samples = len(self.seg.buf) * 512
-                now = time.time()
-                if (
-                    n_samples >= 16000
-                    and (n_samples - self._last_partial_samples) >= 14400
-                    and (now - self._last_partial_t) >= 0.95
-                    and not self._partial_busy
-                    and not self.asr.busy
-                    and self.asr.backlog == 0
-                    and not self.segmenter_ds
-                ):
-                    # Snapshot up to the current speech buffer (max 5.5s) for non-blocking live partial preview
-                    frames_snap = list(self.seg.buf[-172:])
-                    if frames_snap:
+                if self._partial_busy or self.segmenter_ds:
+                    continue
+                now = time.monotonic()
+                window = self.asr.preview_window_frames(len(self.seg.buf), self.seg.silence_run,
+                                                        self._last_partial_samples, self._last_partial_t, now)
+                if window:
+                    with self._partial_lock:
+                        if self.paused or not self.running:
+                            continue
                         self._partial_busy = True
-                        self._last_partial_samples = n_samples
+                        self._last_partial_samples = len(self.seg.buf) * 512
                         self._last_partial_t = now
-                        audio_snap = np.concatenate(frames_snap)
-                        threading.Thread(target=self._emit_partial_async, args=(audio_snap,), daemon=True).start()
+                        epoch = self._partial_epoch
+                    audio_snap = np.concatenate(self.seg.buf[-window:])
+                    threading.Thread(target=self._emit_partial_async,
+                                     args=(audio_snap, epoch), daemon=True).start()
+
+    def _invalidate_preview(self):
+        with self._partial_lock:
+            self._partial_epoch += 1
+            self._last_partial_samples = 0
+            self._last_partial_t = 0.0
+            if self._preview_visible:
+                self._preview_visible = False
+                self.emit({"type": "partial", "text": ""})
 
     def _dispatch(self, utt):
+        self._invalidate_preview()
         if self.sepworker is not None and not self.streaming:
             # overlapping-speech mode: hand the raw segment to the sep worker; it separates, recognizes and
             # does speaker id on the separated streams (voiceprint touched only from that one thread here).
             self.sepworker.submit(utt, None)
             return
+        speaker_started = time.perf_counter()
         sid, conf = self.spk.identify(utt.audio)
         self._utt_recs.append((utt.start, self.spk.last_emb))   # keep this utterance's voiceprint for stop-time re-clustering
         self._apply_merges()
         meta = {"speaker_id": sid, "speaker_conf": round(conf, 3)}
+        meta.update(getattr(utt, "provider_metadata", {}) or {})
         if self.streaming:
             # the streaming path already finished recognition inside push, so go straight to the emit logic
             self._on_text(utt, meta, utt.text, utt.proc_s)
         else:
+            meta["speaker_ms"] = round((time.perf_counter() - speaker_started) * 1000, 1)
+            meta["vad_buffered_ms"] = round(max(0, self.seg.pos / 16000 - utt.end) * 1000, 1)
             self.asr.submit(utt, meta)
 
     def _safe_embed(self, audio):
@@ -744,12 +781,15 @@ class Session:
 
     # ---------- recognition result -> Word ----------
     def _on_text(self, utt, meta, text, proc_s, translation=""):
+        post_started = time.perf_counter()
         # first apply homophone term correction (mapping/range/derivative...), then this course's fixed corrections.
         # both paths (the whole-sentence ASRWorker callback and the direct streaming call) go through here, so one place covers all.
         raw_text = text
         term_changes = []
+        term_corrections = []
         if self.tfix is not None:
-            _, text, term_changes = self.tfix.fix(text)
+            _, text, term_corrections = self.tfix.fix_with_details(text)
+            term_changes = [(edit["original"], edit["replacement"]) for edit in term_corrections]
         # fixed errors like "Green's formula" being misheard as "Green Company" are corrected here in one pass,
         # so what's written to the doc, saved to disk, and highlighted afterward is all the corrected text.
         if self.corrections:
@@ -763,15 +803,29 @@ class Session:
             return
         sid = meta["speaker_id"]
         conf = round(meta.get("speaker_conf", 0), 3)
+        provenance = {"raw_segment_text": raw_text, "term_changes": term_changes,
+                      "term_corrections": term_corrections,
+                      "source_segments": [{"start": utt.start + self.t_offset, "end": utt.end + self.t_offset,
+                                           "raw_text": raw_text, "term_corrections": term_corrections}]}
+        asr_metadata = {key: value for key, value in meta.items() if key.startswith("asr_")}
+        if asr_metadata:
+            provenance["asr"] = asr_metadata
         # smart segmentation on (and recording) -> buffer first, let DeepSeek merge into whole sentences by meaning before emitting;
         # otherwise each VAD fragment becomes a line directly (the old behavior).
         # A Gummy segment carries its own translation, aligned 1:1 with this text, so it must not go through the
         # smart-segmentation buffer (which would merge/split and decouple the translation) -- emit it directly.
         if self.smart_seg and self.seg_pool and self.segmenter_ds and self.running and not translation:
-            self._seg_feed(text, utt.start, utt.end, sid, utt.gap_before, conf)
+            self._seg_feed(text, utt.start, utt.end, sid, utt.gap_before, conf, provenance)
         else:
+            if "asr_queue_ms" in meta:
+                provenance["timing_ms"] = {"asr_queue": meta["asr_queue_ms"],
+                                           "asr_decode_and_clean": round(proc_s * 1000, 1),
+                                           "text_correction": round((time.perf_counter() - post_started) * 1000, 1)}
+                for source, stage in (("speaker_ms", "speaker"), ("vad_buffered_ms", "vad_buffered_audio")):
+                    if source in meta:
+                        provenance["timing_ms"][stage] = meta[source]
             self._emit_line(text, utt.start, utt.end, sid, utt.gap_before, conf, proc_s, translation,
-                            provenance={"raw_segment_text": raw_text, "term_changes": term_changes})
+                            provenance=provenance)
 
     def _emit_line(self, text, start, end, sid, gap, conf, proc_s=0.0, translation="", provenance=None):
         """Write a line (possibly merged from multiple fragments) to disk and push it to the frontend. line_id/paragraph state are maintained here.
@@ -811,11 +865,14 @@ class Session:
         else:
             self.para_chars += len(text)
 
+        highlight_started = time.perf_counter()
         kind, score, reasons = self.hl.judge(text, start)
         if self.pending_key > 0:
             kind, self.pending_key = "key", 0
             reasons = reasons + ["Manual tag"]
 
+        spans = self.hl.spans(text, reasons)
+        highlight_elapsed = time.perf_counter() - highlight_started
         self.line_id += 1
         off = self.t_offset          # resume: append to the old timeline (off=0 when a new session starts from 0)
         rec = {
@@ -831,7 +888,7 @@ class Session:
             "kind": kind,
             "score": score,
             "reasons": reasons,
-            "highlight_spans": self.hl.spans(text, reasons),
+            "highlight_spans": spans,
             "new_para": bool(new_para),
             "proc_s": round(proc_s, 2),
         }
@@ -839,17 +896,19 @@ class Session:
         self.last_line_id = self.line_id
         if provenance:
             rec.update(provenance)
+            if "timing_ms" in provenance:
+                rec["timing_ms"] = {**provenance["timing_ms"], "highlight": round(highlight_elapsed * 1000, 1)}
         try:
             self.rec.write(rec)
         except Exception as e:
             self._on_status(f"Failed to write record: {e}")
         if self.word is not None and not (self.only_key and not kind):
             self.word.push(rec)
-        self.emit({"type": "line", **{key: value for key, value in rec.items() if key not in ("raw_segment_text", "term_changes")}})
+        self.emit({"type": "line", **self._public_caption(rec)})
         # AI real-time correction: emit the original instantly, then asynchronously let DeepSeek fix homophone typos and push line_update when done
         if not self._stopping and self.ai_correct and self.correct_pool and self.corrector and self.corrector.ready:
             try:
-                self.correct_pool.submit(self._ai_correct, rec["id"], rec["ts"], text)
+                self.correct_pool.submit(self._ai_correct, rec["id"], rec["ts"], text, rec["highlight_spans"])
             except RuntimeError:
                 pass
         # Translation subtitle line, attached below the original. The Gummy backend already produced the
@@ -872,15 +931,18 @@ class Session:
                 pass
 
     # ---------- DeepSeek smart segmentation ----------
-    _SEG_NORM = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+    @staticmethod
+    def _public_caption(record):
+        private = {"raw_segment_text", "term_changes", "term_corrections", "source_segments"}
+        return {key: value for key, value in record.items() if key not in private}
     SEG_FORCE_FRAGS = 12       # too many buffered fragments and still no sentence -> force emit fragment by fragment (safety valve)
     SEG_FORCE_CHARS = 140
 
     @classmethod
     def _norm_seg(cls, s):
-        return cls._SEG_NORM.sub("", s or "")
+        return "".join(char for char in (s or "") if not char.isspace() and not unicodedata.category(char).startswith("P"))
 
-    def _seg_feed(self, text, start, end, sid, gap, conf):
+    def _seg_feed(self, text, start, end, sid, gap, conf, provenance=None):
         with self._seg_lock:
             # speaker changed: definitely a sentence boundary; force-emit what's buffered first, don't merge two people's words into one sentence
             force = bool(self._seg_frags and sid != self._seg_frags[-1]["sid"])
@@ -890,11 +952,11 @@ class Session:
             else:
                 pending = None
             self._seg_frags.append({"text": text, "start": start, "end": end,
-                                    "sid": sid, "gap": gap, "conf": conf})
+                                    "sid": sid, "gap": gap, "conf": conf, "provenance": provenance})
             buf = "".join(f["text"] for f in self._seg_frags)
         if pending:
             for f in pending:
-                self._emit_line(f["text"], f["start"], f["end"], f["sid"], f["gap"], f["conf"])
+                self._emit_line(f["text"], f["start"], f["end"], f["sid"], f["gap"], f["conf"], provenance=f.get("provenance"))
         self.emit({"type": "partial", "text": buf})   # live preview of the content being accumulated for this line
         self._seg_flush_maybe()
 
@@ -919,7 +981,7 @@ class Session:
                 frags = None
         if frags:
             for f in frags:
-                self._emit_line(f["text"], f["start"], f["end"], f["sid"], f["gap"], f["conf"])
+                self._emit_line(f["text"], f["start"], f["end"], f["sid"], f["gap"], f["conf"], provenance=f.get("provenance"))
             self.emit({"type": "partial", "text": ""})
             return
         self.seg_pool.submit(self._seg_worker, snapshot)
@@ -953,7 +1015,7 @@ class Session:
         for s in commit_texts:
             target = self._norm_seg(s).lower()
             if not target:
-                continue
+                return
             acc, j = "", i
             while j < len(snapshot) and len(acc) < len(target):
                 acc += norm[j]
@@ -981,8 +1043,10 @@ class Session:
             remain = "".join(f["text"] for f in self._seg_frags)
         for (a, b), s in zip(groups, commit_texts):
             grp = taken[a:b]
+            sources = [source for fragment in grp for source in (fragment.get("provenance") or {}).get("source_segments", [])]
             self._emit_line(s, grp[0]["start"], grp[-1]["end"], grp[0]["sid"],
-                            grp[0]["gap"], min(g["conf"] for g in grp))
+                            grp[0]["gap"], min(g["conf"] for g in grp),
+                            provenance={"source_segments": sources})
         self.emit({"type": "partial", "text": remain})
 
     def _seg_flush_all(self):
@@ -991,7 +1055,7 @@ class Session:
             frags = self._seg_frags
             self._seg_frags = []
         for f in frags:
-            self._emit_line(f["text"], f["start"], f["end"], f["sid"], f["gap"], f["conf"])
+            self._emit_line(f["text"], f["start"], f["end"], f["sid"], f["gap"], f["conf"], provenance=f.get("provenance"))
         if frags:
             self.emit({"type": "partial", "text": ""})
 
@@ -1085,7 +1149,7 @@ class Session:
             except Exception:
                 pass
 
-    def _ai_correct(self, line_id, ts, text):
+    def _ai_correct(self, line_id, ts, text, spans=None):
         # Cloud dialect model normalizes output text, which can still read
         # rough, so polish phrasing; for every other backend, fix phonetic typos as before.
         dialect = self.cfg["asr"].get("backend") == "aliyun_funasr"
@@ -1099,7 +1163,8 @@ class Session:
         if not fixed or fixed == text:
             return
         # push to the frontend to replace that line
-        self.emit({"type": "line_update", "id": line_id, "text": fixed})
+        self.emit({"type": "line_update", "id": line_id, "text": fixed,
+                   "highlight_spans": rematch_spans(fixed, spans)})
         # persist: record an edit so reloading the transcript shows the corrected/polished text
         try:
             rec = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "line_id": line_id,
@@ -1199,6 +1264,14 @@ class Session:
             "speech": round(src.speech_prob, 2),
             "speaking": src.speaking,
             "backlog": src.backlog if self.streaming else self.asr.backlog,
+            "asr_overload_drops": self.asr.overloaded,
+            "asr_device": getattr(self.asr.backend, "device", None),
+            "asr_compute_type": getattr(self.asr.backend, "compute_type", None),
+            "active_provider": self.cfg["asr"].get("backend", "whisper"),
+            "provider_state": (self.sasr.provider.status(self.sasr.session_id)["state"]
+                               if self.streaming and getattr(self.sasr.provider, "name", "") == "deepgram" else None),
+            "provider_error": (self.sasr.provider.status(self.sasr.session_id)["error"]
+                               if self.streaming and getattr(self.sasr.provider, "name", "") == "deepgram" else ""),
             "rtf": round(src.rtf if self.streaming else self.asr.rtf, 2),
             "streaming": self.streaming,
             "lines": self.rec.n,
@@ -1219,6 +1292,8 @@ class App:
         #   self.sessions[cid] = {"s": Session, "ws": ws or None, "detached_at": float or None}
         self._open_ws = weakref.WeakSet()   # every live socket (/ws and /ws_meeting), closed on shutdown
         self.sessions = {}
+        self._academic_job = None
+        self._study_jobs = {}
         self._caption_sockets = {}
         self.cid_user = {}        # {cid: voiceprint-library account id} -- computed from the token at connect time, used when recording starts / renaming
         self.cid_admin = {}       # {cid: bool} -- whether this connection's account is an admin; computed at connect (handle_cmd has no request in scope)
@@ -1451,8 +1526,7 @@ class App:
         text = class_files.extract_text(path, ext)
         if not class_files.save_text(d, fid, text):
             return False
-        ds = DeepSeek(self.cfg)
-        idx = class_files.build_index(ds, name, text)
+        idx = class_files.lexical_index(name, text)
         if not idx:
             return False
         m = self._read_account_json(request, "class_files_index", {}) or {}
@@ -1707,6 +1781,8 @@ class App:
         emit = self._emit_to_cid(cid)            # send only to this cid's current connection
         ent = self.sessions.get(cid)
         sess = ent["s"] if ent else None         # this client's own session
+        if ent and ent.get("stopping"):
+            return
 
         if cmd == "devices":
             await ws.send_str(json.dumps(
@@ -1729,13 +1805,23 @@ class App:
                     emit({"type": "error",
                           "msg": "Guardian consent required: Learners under 18 require verified parental/guardian consent under DPDP Act."})
                     return
+            requested_backend = m.get("backend") or self.cfg.get("asr", {}).get("backend", "whisper")
+            if requested_backend == "deepgram":
+                if m.get("cloud_authorized") is not True:
+                    emit({"type": "error",
+                          "msg": "Select the cloud-processing authorization before sending classroom audio to Deepgram."})
+                    return
+                if user_key and user_key != "owner" and not privacy_consent.has_consent(user_key, "third_party"):
+                    emit({"type": "error",
+                          "msg": "External cloud processing consent is required in Privacy settings before using Deepgram."})
+                    return
 
             # protect the server: cap concurrent sessions. Count both running sessions AND ones still
             # loading ("starting"), then reserve THIS slot synchronously below. Without the reservation,
             # many concurrent starts all read below the cap during the awaited model load (s.start) and
             # blow past max_sessions -- the guard would fail exactly when it matters most.
             running = sum(1 for e in self.sessions.values()
-                          if e.get("starting") or (e.get("s") is not None and e["s"].running))
+                          if e.get("starting") or e.get("stopping") or (e.get("s") is not None and e["s"].running))
             if running >= self.max_sessions:
                 emit({"type": "error",
                       "msg": f"Server busy ({running} active transcription sessions running). Please try again later."})
@@ -1765,16 +1851,19 @@ class App:
                     cfg["asr"][k] = m[k]
             # In India deployment, route to supported backends and fallback safely
             b = cfg["asr"].get("backend", "whisper")
-            if b.startswith("aliyun") or b not in ("whisper", "sarvam", "bhashini", "zipformer", "indicconformer"):
+            if b.startswith("aliyun") or b not in ("whisper", "sarvam", "bhashini", "zipformer", "indicconformer", "deepgram"):
                 b = "whisper"
             elif b == "indicconformer":
                 b = "whisper"
             cfg["asr"]["backend"] = b
             if b == "whisper":
                 cfg["asr"]["streaming"] = False
-                _tf = m.get("translate_from")
-                if _tf in ("zh", "en", "fr", "de", "it", "ja", "ko", "es", "ru", "hi", "mr"):
-                    cfg["asr"]["language"] = _tf
+                configure_whisper_language(cfg["asr"], m)
+            elif b == "deepgram":
+                cfg["asr"]["_deepgram_authorized"] = m.get("cloud_authorized") is True
+                cfg["asr"]["streaming"] = True
+                recognized_language = m.get("recognition_language")
+                cfg["asr"]["language"] = recognized_language if recognized_language in ("en", "en-IN", "hi", "mr", "classroom") else "classroom"
             # overlapping-speech separation works per VAD segment, so it can't ride the continuous streaming path.
             # When it's on, keep the user's chosen model but run it in its offline whole-sentence form (same model,
             # segment-by-segment) -- so any model, including the cloud ones, can be used with separation.
@@ -1879,8 +1968,12 @@ class App:
 
         elif cmd == "stop":
             if sess:
-                self.sessions.pop(cid, None)
-                path, meta = await asyncio.get_running_loop().run_in_executor(None, sess.stop)
+                ent["stopping"] = True
+                try:
+                    path, meta = await asyncio.get_running_loop().run_in_executor(None, sess.stop)
+                finally:
+                    if self.sessions.get(cid) is ent:
+                        self.sessions.pop(cid, None)
                 if sess.course_id:
                     self.lib.assign(os.path.basename(path), sess.course_id)
                 # after meta.json is persisted, sync into PG (title/duration_s/owner/course_id)
@@ -1901,6 +1994,8 @@ class App:
         elif cmd == "pause":
             if sess:
                 sess.paused = bool(m.get("value", True))
+                if sess.paused:
+                    sess._invalidate_preview()
                 emit({"type": "notice",
                       "msg": "Paused" if sess.paused else "Resumed"})
 
@@ -2563,6 +2658,19 @@ class App:
         return web.json_response({"warnings": warnings})
 
 
+    async def _run_academic_job(self, adapter, method, *args):
+        loop = asyncio.get_running_loop()
+        if adapter.provider != "ollama":
+            return await loop.run_in_executor(None, method, *args)
+        if any(entry.get("starting") or entry.get("stopping")
+               or (entry.get("s") is not None and entry["s"].running)
+               for entry in self.sessions.values()):
+            raise web.HTTPServiceUnavailable(reason="Academic generation is deferred while captions are active. Try after stopping the recording.")
+        if self._academic_job is not None and not self._academic_job.done():
+            raise web.HTTPServiceUnavailable(reason="Another local academic generation is running. Try again shortly.")
+        self._academic_job = loop.run_in_executor(None, method, *args)
+        return await asyncio.shield(self._academic_job)
+
     async def api_summarize(self, request):
         if not self.check_token(request):
             return web.json_response({"error": "Invalid or missing token"}, status=401)
@@ -2594,6 +2702,8 @@ class App:
             return web.json_response(
                 {"error": ds.unavailable_reason or "The configured LLM is unavailable."},
                 status=503)
+        if ds.provider != "ollama" or not ds.is_local:
+            return web.json_response({"error": "Lecture summaries require loopback Ollama"}, status=503)
         # recognize this session's blackboard shots and fold them into the summary
         board = ""
         sid = body.get("sid")
@@ -2602,7 +2712,7 @@ class App:
             try:
                 from board import board_content
                 board = await asyncio.get_running_loop().run_in_executor(
-                    None, board_content, sdir, self.cfg)
+                    None, lambda: board_content(sdir, self.cfg, local_only=True))
             except Exception:
                 board = ""
         # Textbook grounding: if this course has a stored syllabus (by title or its subject tags), pass it in
@@ -2661,9 +2771,11 @@ class App:
         except Exception:
             materials, used_files = [], []
         try:
-            out = await asyncio.get_running_loop().run_in_executor(
-                None, ds.summarize, lines, body.get("title"), board,
+            out = await self._run_academic_job(
+                ds, ds.summarize, lines, body.get("title"), board,
                 body.get("lang") or "zh-Hans", syllabus, materials)
+        except web.HTTPServiceUnavailable as exc:
+            return web.json_response({"error": exc.reason}, status=503)
         except Exception as e:
             return web.json_response({"error": f"DeepSeek call failed: {e}"}, status=502)
         if used_files:
@@ -2756,6 +2868,7 @@ class App:
             e = latest.get(l.get("id"))
             if e:
                 l["text"] = e["after"]
+                l["highlight_spans"] = rematch_spans(l["text"], l.get("highlight_spans"))
                 l["edited"] = True
         # manual marks (key/define/clear) override kind -- stored in marks.json, the original transcript untouched
         marks = self._load_marks(sid)
@@ -3121,6 +3234,7 @@ class App:
         data = {
             "summary": str(m.get("summary") or ""),
             "key_points": list(m.get("key_points") or []),
+            "evidence_sections": m["evidence_sections"][:48] if isinstance(m.get("evidence_sections"), list) else [],
             "corrections": list(m.get("corrections") or []),
             "applied": list(m.get("applied") or []),   # errors already fixed with one click; the frontend uses this to hide the entry
             "at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -3675,7 +3789,7 @@ class App:
                 parts.append("\n".join(l.get("text", "") for l in ls))
             try:
                 from board import board_content
-                bc = board_content(self._session_dir(sid), self.cfg)
+                bc = board_content(self._session_dir(sid), self.cfg, local_only=True)
                 if bc and bc.strip():
                     boards.append(bc)
             except Exception:
@@ -3758,6 +3872,8 @@ class App:
         if not self.check_token(request):
             return web.json_response({"error": "Invalid or missing token"}, status=401)
         ds = DeepSeek(self.cfg)
+        if ds.provider != "ollama" or not ds.is_local:
+            return web.json_response({"error": "Course intelligence requires loopback Ollama"}, status=503)
         if not ds.ready:
             return web.json_response({"error": "DeepSeek key is not configured"}, status=400)
         try:
@@ -3792,7 +3908,9 @@ class App:
         else:
             content = text
         try:
-            result = await asyncio.get_running_loop().run_in_executor(None, fn, content, label, ds, lang)
+            result = await self._run_academic_job(ds, fn, content, label, ds, lang)
+        except web.HTTPServiceUnavailable as exc:
+            return web.json_response({"error": exc.reason}, status=503)
         except Exception as e:
             return web.json_response({"error": f"AI generation failed: {e}"}, status=500)
         if kind == "exam" and n > 0:
@@ -3806,17 +3924,116 @@ class App:
             pass
         return web.json_response(result)
 
+    def _course_grounded_inputs(self, name, tag, file_ids, request):
+        from class_files import load_materials
+        from course_grounding import syllabus_text
+        from syllabus import load_syllabus
+
+        sessions = self._session_ids_by_tag(tag, request) if tag else self._course_session_ids(name, request)
+        lectures, board_signatures = [], []
+        for sid in reversed(sessions):
+            if not self._owns_session(request, sid):
+                continue
+            directory, lines = self._load_lines(sid)
+            if not directory or not lines:
+                continue
+            try:
+                with open(os.path.join(directory, "meta.json"), encoding="utf-8") as handle:
+                    metadata = json.load(handle)
+            except (OSError, ValueError):
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            lectures.append({"sid": sid, "title": str(metadata.get("title") or sid), "lines": lines,
+                             "directory": directory})
+            shots = os.path.join(directory, "shots")
+            if os.path.isdir(shots):
+                with os.scandir(shots) as entries:
+                    for entry in entries:
+                        if entry.is_file() and entry.name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                            board_signatures.append([sid, entry.name, entry.stat().st_mtime_ns])
+        inventory = self._read_account_json(request, "class_files", []) or []
+        authorized = {entry.get("id") for entry in inventory if isinstance(entry, dict)}
+        if any(identifier not in authorized for identifier in file_ids):
+            raise PermissionError("An attached course material file is not accessible")
+        materials = load_materials(self._class_files_dir(request), file_ids, inventory)
+        supporting = [{"source_type": "document", "label": item["name"], "text": item["text"]}
+                      for item in materials]
+        syllabus = load_syllabus(self._records_root(), tag or name)
+        if syllabus:
+            supporting.append({"source_type": "syllabus", "label": tag or name,
+                               "text": syllabus_text(syllabus)[:6000]})
+        return lectures, supporting, sorted(board_signatures)
+
+    async def _course_grounded(self, request, kind):
+        if not self.check_token(request):
+            return web.json_response({"error": "Invalid or missing token"}, status=401)
+        try:
+            body = await request.json()
+            name, tag = str(body.get("name") or "").strip(), str(body.get("tag") or "").strip()
+            language = str(body.get("lang") or "en")
+            file_ids = body.get("file_ids") or []
+            if (not (name or tag) or len(name or tag) > 160 or not isinstance(file_ids, list)
+                    or len(file_ids) > 4 or any(not isinstance(item, str) or not re.fullmatch(r"[\w-]+", item)
+                                               for item in file_ids)):
+                raise ValueError("Specify a course or subject and up to four document IDs")
+            if not re.fullmatch(r"[A-Za-z-]{2,16}", language):
+                language = "en"
+            lectures, supporting, board_signatures = await asyncio.to_thread(
+                self._course_grounded_inputs, name, tag, list(dict.fromkeys(file_ids)), request)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except (ValueError, TypeError, AttributeError, OSError) as exc:
+            return web.json_response({"error": f"Unable to resolve course sources: {exc}"}, status=400)
+        if not lectures and (kind == "summary" or not supporting):
+            return web.json_response({"no_transcript": True, "practice_only": kind == "mock"})
+        ds = DeepSeek(self.cfg)
+        cache = self._course_cache_path(name, f"grounded_v1_{kind}_{language}", request, tag=tag or None)
+        fingerprint = hashlib.sha256(json.dumps([ds.model, lectures, supporting, board_signatures],
+                                                ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        if not body.get("refresh"):
+            try:
+                with open(cache, encoding="utf-8") as handle:
+                    stored = json.load(handle)
+                if stored.get("fingerprint") == fingerprint and isinstance(stored.get("result"), dict):
+                    return web.json_response(stored["result"])
+            except (OSError, ValueError, AttributeError):
+                pass
+        if ds.provider != "ollama" or not ds.is_local or not ds.ready:
+            return web.json_response({"error": "Course intelligence requires available loopback Ollama"}, status=503)
+
+        def generate():
+            from board import board_content
+            from course_grounding import course_summary, practice_paper
+
+            sources = list(supporting)
+            for lecture in lectures:
+                content = board_content(lecture["directory"], self.cfg, local_only=True)
+                if content:
+                    sources.append({"source_type": "whiteboard_ocr", "sid": lecture["sid"],
+                                    "label": lecture["title"], "text": content})
+            return (course_summary(lectures, sources, tag or name, ds, language) if kind == "summary"
+                    else practice_paper(lectures, sources, ds))
+
+        try:
+            result = await self._run_academic_job(ds, generate)
+            result.update(sessions=len(lectures), at=time.strftime("%Y-%m-%d %H:%M:%S"))
+            self._save_study_cache(cache, fingerprint, result)
+        except web.HTTPServiceUnavailable as exc:
+            return web.json_response({"error": exc.reason}, status=503)
+        except (ValueError, OSError) as exc:
+            return web.json_response({"error": f"Course generation failed: {exc}"}, status=502)
+        return web.json_response(result)
+
     async def api_course_summary(self, request):
-        from course import aggregate_summary
-        return await self._course_ai(request, "summary", aggregate_summary)
+        return await self._course_grounded(request, "summary")
 
     async def api_course_exam(self, request):
         from course import predict_exam
         return await self._course_ai(request, "exam", predict_exam)
 
     async def api_course_mock(self, request):
-        from course import mock_exam
-        return await self._course_ai(request, "mock", mock_exam)
+        return await self._course_grounded(request, "mock")
 
     # ---------- audio playback ----------
     @staticmethod
@@ -3919,14 +4136,33 @@ class App:
 
     # ---------- review: flashcards / self-quiz / follow-up questions ----------
     async def _lines_for(self, body):
-        lines = body.get("lines")
-        if lines:
-            return lines
         sid = body.get("sid")
         if sid:
             _, lines = self._load_lines(sid)
             return lines or []
-        return []
+        lines = body.get("lines")
+        return lines if isinstance(lines, list) else []
+
+    @staticmethod
+    def _study_fingerprint(lines, adapter):
+        payload = json.dumps([2, adapter.provider, adapter.model,
+                              [[line.get(key) for key in ("id", "ts", "start", "text")]
+                               for line in lines if isinstance(line, dict)]], ensure_ascii=False)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _save_study_cache(path, fingerprint, result):
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                                             delete=False) as handle:
+                pending = handle.name
+                json.dump({"fingerprint": fingerprint, "result": result}, handle, ensure_ascii=False)
+            os.replace(pending, path)
+            pending = None
+        finally:
+            if pending is not None:
+                os.unlink(pending)
 
     async def api_study(self, request):
         if not self.check_token(request):
@@ -3944,14 +4180,72 @@ class App:
         if not lines:
             return web.json_response({"error": "No transcription content for this session"}, status=400)
         ds = DeepSeek(self.cfg)
+        sid = body.get("sid")
+        path = os.path.join(self._session_dir(sid), f"study-{mode}.json") if sid else None
+        fingerprint = self._study_fingerprint(lines, ds) if path else None
+        if path and not body.get("refresh"):
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    cached = json.load(handle)
+                if cached.get("fingerprint") == fingerprint and isinstance(cached["result"].get(mode), list):
+                    return web.json_response(cached["result"])
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                pass
+        if body.get("cached_only"):
+            return web.json_response({mode: []})
         if not ds.ready:
-            return web.json_response({"error": "DeepSeek API key is not configured"}, status=503)
+            return web.json_response({"error": ds.unavailable_reason}, status=503)
+        job_id = body.get("job_id")
+        job = None
+        if job_id is not None:
+            if not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}", job_id):
+                return web.json_response({"error": "Invalid study job ID"}, status=400)
+            if self._study_jobs:
+                return web.json_response({"error": "A study job is already running"}, status=503)
+            job = {"owner": self._owner_id(request), "cancel": threading.Event(),
+                   "progress": {"status": "running", "requested": 0, "accepted": 0}}
+            self._study_jobs[job_id] = job
+
+        def run_study():
+            if job is None:
+                return ds.study(lines, mode, body.get("title"))
+            def progress(snapshot):
+                job["progress"] = snapshot
+            return ds.study(lines, mode, body.get("title"), on_progress=progress, is_cancelled=job["cancel"].is_set)
+
         try:
-            out = await asyncio.get_running_loop().run_in_executor(
-                None, ds.study, lines, mode, body.get("title"))
+            out = await self._run_academic_job(ds, run_study)
+        except web.HTTPServiceUnavailable as exc:
+            return web.json_response({"error": exc.reason}, status=503)
         except Exception as e:
-            return web.json_response({"error": f"DeepSeek call failed: {e}"}, status=502)
+            return web.json_response({"error": f"Study generation failed: {e}"}, status=502)
+        finally:
+            if job is not None:
+                job["cancel"].set()
+                self._study_jobs.pop(job_id, None)
+        generation = out.get("generation", {})
+        if not out.get(mode):
+            reason = ("No eligible distinct concepts were found" if generation.get("requested") == 0
+                      else "No grounded items passed validation; retry or choose a different transcript")
+            return web.json_response({"error": reason, "generation": generation}, status=422)
+        if generation.get("status") == "cancelled":
+            return web.json_response(out)
+        if path:
+            try:
+                self._save_study_cache(path, fingerprint, out)
+            except OSError:
+                return web.json_response({"error": "Generated study material could not be saved"}, status=500)
         return web.json_response(out)
+
+    async def api_study_job(self, request):
+        if not self.check_token(request):
+            return web.json_response({"error": "Invalid or missing token"}, status=401)
+        job = self._study_jobs.get(request.match_info["job_id"])
+        if not job or job["owner"] != self._owner_id(request):
+            return web.json_response({"error": "Study job not found"}, status=404)
+        if request.method == "DELETE":
+            job["cancel"].set()
+        return web.json_response({**job["progress"], "cancellation_requested": job["cancel"].is_set()})
 
     async def api_ask(self, request):
         if not self.check_token(request):
@@ -3969,11 +4263,14 @@ class App:
         if not lines:
             return web.json_response({"error": "No transcription content for this session"}, status=400)
         ds = DeepSeek(self.cfg)
+        if not ds.is_local:
+            return web.json_response({"error": "Lecture tutor requires local inference"}, status=503)
         if not ds.ready:
-            return web.json_response({"error": "DeepSeek API key is not configured"}, status=503)
+            return web.json_response({"error": ds.unavailable_reason}, status=503)
         try:
-            out = await asyncio.get_running_loop().run_in_executor(
-                None, ds.ask, lines, question, body.get("history"), body.get("title"))
+            out = await self._run_academic_job(ds, ds.ask, lines, question, body.get("history"), body.get("title"))
+        except web.HTTPServiceUnavailable as exc:
+            return web.json_response({"error": exc.reason}, status=503)
         except Exception as e:
             return web.json_response({"error": f"DeepSeek call failed: {e}"}, status=502)
         return web.json_response(out)
@@ -4265,7 +4562,7 @@ class App:
         if os.path.exists(mp):
             with open(mp, encoding="utf-8") as f:
                 meta = json.load(f)
-        return web.json_response({"sid": s["sid"], "meta": meta, "lines": lines,
+        return web.json_response({"sid": s["sid"], "meta": meta, "lines": [Session._public_caption(line) for line in lines],
                                   "allow_download": s.get("allow_download", True)})
 
     # ---------- startup ----------

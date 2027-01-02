@@ -22,7 +22,36 @@ if BACKEND_ROOT not in sys.path:
 _WHISPER_CACHE = {}
 _WHISPER_INFER_LOCKS = {}
 _WHISPER_CACHE_LOCK = threading.Lock()
+_CUDA_DLL_DIRS = {}
 _LOG = logging.getLogger(__name__)
+CLASSROOM_LANGUAGES = frozenset({"en", "hi", "mr"})
+_DEVANAGARI = re.compile(r"[\u0900-\u097f]")
+
+
+def _has_phrase_loop(text):
+    words = [word.strip(".,!?;:।॥").casefold() for word in text.split()]
+    for start in range(len(words) - 5):
+        for width in range(2, min(24, (len(words) - start) // 2) + 1):
+            phrase = words[start:start + width]
+            prefix_size = width if width < 6 else (width + 1) // 2
+            repeated = phrase + phrase[:prefix_size]
+            if words[start + width:start + width + len(repeated)] == repeated:
+                return True
+    return False
+
+
+def configure_cuda_libraries():
+    """Register optional locally provisioned Windows CUDA libraries once."""
+    if os.name != "nt":
+        return
+    root = os.path.join(HERE, "models", "tools", "cuda12", "nvidia")
+    directories = [os.path.join(root, package, "bin") for package in ("cublas", "cudnn", "cuda_runtime")]
+    override = os.environ.get("ASR_CUDA_DLL_DIRS", "")
+    for path in [*directories, *filter(None, override.split(os.pathsep))]:
+        path = os.path.abspath(path)
+        if os.path.isdir(path) and path not in _CUDA_DLL_DIRS:
+            _CUDA_DLL_DIRS[path] = os.add_dll_directory(path)
+            os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
 
 
 def cuda_driver_available():
@@ -97,32 +126,46 @@ class WhisperBackend(Backend):
     name = "whisper"
     supports_prompt = True
 
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self._decode_lock = threading.Lock()
+        self.device_warning = None
+
     def load(self):
+        return self._load()
+
+    def _load(self, force_cpu=False):
+        wcfg = self.cfg.get("whisper") or {}
+        requested = "cpu" if force_cpu else self.cfg.get("device", wcfg.get("device", "auto"))
+        if requested not in {"auto", "cpu", "cuda"}:
+            raise ValueError("Whisper device must be auto, cpu, or cuda")
+        cuda_mode = self.cfg.get("cuda_compute_type", "int8_float16")
+        if cuda_mode not in {"int8_float16", "float16"}:
+            raise ValueError("Whisper CUDA compute type must be int8_float16 or float16")
+        if requested != "cpu":
+            with _WHISPER_CACHE_LOCK:
+                configure_cuda_libraries()
         import ctranslate2
         from faster_whisper import WhisperModel
-        wcfg = self.cfg.get("whisper") or {}
         model_name = self.cfg.get("model") or wcfg.get("model", "small")
         cpu_compute_type = self.cfg.get("compute_type") or wcfg.get("compute_type", "int8")
         cpu_threads = int(self.cfg.get("cpu_threads") or wcfg.get("cpu_threads", 8))
         local_only = self.cfg.get("local_files_only", True)
-        requested = self.cfg.get("device", wcfg.get("device", "auto"))
-        if requested not in {"auto", "cpu", "cuda"}:
-            raise ValueError("Whisper device must be auto, cpu, or cuda")
         candidates = []
-        self.device_warning = None
-        if requested != "cpu" and cuda_driver_available():
+        if not force_cpu:
+            self.device_warning = None
+        if requested != "cpu":
             try:
                 if ctranslate2.get_cuda_device_count() > 0:
                     supported = ctranslate2.get_supported_compute_types("cuda")
-                    mode = next((mode for mode in ("int8_float16", "float16") if mode in supported), None)
-                    if mode:
-                        candidates.append(("cuda", mode))
+                    if cuda_mode in supported:
+                        candidates.append(("cuda", cuda_mode))
             except (RuntimeError, OSError) as exc:
-                self.device_warning = f"CUDA probe failed ({type(exc).__name__}); using CPU"
-        if requested == "cuda" and not candidates and not self.device_warning:
-            self.device_warning = "CUDA is unavailable; using CPU"
+                self.device_warning = f"CUDA probe failed: {exc}; using CPU"
+        if requested != "cpu" and not candidates and not self.device_warning:
+            self.device_warning = f"CUDA {cuda_mode} is unavailable; using CPU"
         candidates.append(("cpu", cpu_compute_type))
-        t0 = time.time()
+        t0 = time.perf_counter()
         with _WHISPER_CACHE_LOCK:
             for device, compute_type in candidates:
                 key = (model_name, device, compute_type, cpu_threads, local_only)
@@ -138,7 +181,7 @@ class WhisperBackend(Backend):
                     except Exception as exc:
                         if device == "cpu":
                             raise RuntimeError("Whisper could not load on the CPU. Run local AI setup and preflight.") from exc
-                        self.device_warning = f"CUDA decoding probe failed ({type(exc).__name__}); trying CPU fallback"
+                        self.device_warning = f"CUDA decoding probe failed: {exc}; using CPU"
                         _LOG.warning(self.device_warning)
                         del cached
                         continue
@@ -146,40 +189,79 @@ class WhisperBackend(Backend):
                     _WHISPER_INFER_LOCKS[key] = threading.Lock()
                 self.model = cached
                 self._infer_lock = _WHISPER_INFER_LOCKS[key]
+                self._cache_key = key
                 self.device = device
                 self.compute_type = compute_type
                 break
-        return time.time() - t0
+        return time.perf_counter() - t0
 
-    def transcribe(self, audio, with_prompt=True, beam_size=None):
+    def _recover_cuda(self, error):
+        with _WHISPER_CACHE_LOCK:
+            if _WHISPER_CACHE.get(self._cache_key) is self.model:
+                _WHISPER_CACHE.pop(self._cache_key)
+                _WHISPER_INFER_LOCKS.pop(self._cache_key)
+            self.model = None
+        self.device_warning = f"CUDA decode failed: {error}; switched to CPU"
+        _LOG.warning(self.device_warning)
+        self._load(force_cpu=True)
+
+    def transcribe(self, audio, with_prompt=True, beam_size=None, preview=False):
         if len(audio) < 1600 or not np.any(audio):
             return ""
-        dur = len(audio) / 16000.0
         kw = {
             "hotwords": self.cfg.get("hotwords") or None,
-            "max_new_tokens": int(dur * self.cfg.get("max_tokens_per_second", 14)) + 16,
             "without_timestamps": True,
             "temperature": 0.0,
             "no_speech_threshold": 0.6,
             "compression_ratio_threshold": 2.4,
         }
+        if preview:
+            kw["max_new_tokens"] = min(128, int(len(audio) / 16000 * self.cfg.get("max_tokens_per_second", 14)) + 16)
         if with_prompt and self.cfg.get("prompt"):
             kw["initial_prompt"] = self.cfg["prompt"]
-        lang = normalize_whisper_lang(self.cfg.get("language", "en"))
+        language = self.cfg.get("language", "en")
+        lang = None if language in ("auto", "classroom") else normalize_whisper_lang(language)
         bs = int(beam_size if beam_size is not None else self.cfg.get("beam_size", 2))
-        lock = getattr(self, "_infer_lock", None)
-        if lock is not None:
-            with lock:
-                segs, _ = self.model.transcribe(
-                    audio, language=lang, beam_size=bs,
-                    condition_on_previous_text=False, vad_filter=False, **kw)
-                segs = list(segs)
-        else:
-            segs, _ = self.model.transcribe(
-                audio, language=lang, beam_size=bs,
-                condition_on_previous_text=False, vad_filter=False, **kw)
-            segs = list(segs)
+        with self._decode_lock:
+            try:
+                segs = self._segments(audio, lang, bs, kw)
+                error = None
+            except RuntimeError as exc:
+                error = str(exc)
+                if self.device != "cuda" or not any(marker in error.lower() for marker in (
+                    "out of memory", "alloc_failed", "cuda failed", "cublas", "cudnn", "cuda error",
+                )):
+                    raise
+            if error is not None:
+                self._recover_cuda(error)
+                segs = self._segments(audio, lang, bs, kw)
         return " ".join(s.text.strip() for s in segs if s.text and s.text.strip())
+
+    def _segments(self, audio, language, beam_size, options):
+        with self._infer_lock:
+            if self.cfg.get("language") == "classroom" and self.model.model.is_multilingual:
+                _, _, probabilities = self.model.detect_language(audio=audio)
+                candidates = [(code, confidence) for code, confidence in probabilities if code in CLASSROOM_LANGUAGES]
+                language = max(candidates, key=lambda candidate: candidate[1], default=(None, 0))[0]
+            if language in ("hi", "mr"):
+                options = dict(options)
+                for hint in ("hotwords", "initial_prompt"):
+                    value = options.get(hint)
+                    if isinstance(value, str) and not _DEVANAGARI.search(value):
+                        options.pop(hint)
+            segments, _ = self.model.transcribe(audio, language=language, beam_size=beam_size,
+                                                condition_on_previous_text=False, vad_filter=False, **options)
+            segments = list(segments)
+            if (language in ("hi", "mr") and "max_new_tokens" not in options
+                    and any(_has_phrase_loop(segment.text) for segment in segments if segment.text)):
+                retry_options = {**options, "no_repeat_ngram_size": 6}
+                retry, _ = self.model.transcribe(audio, language=language, beam_size=beam_size,
+                                                 condition_on_previous_text=False, vad_filter=False, **retry_options)
+                retry = list(retry)
+                if (any(segment.text and segment.text.strip() for segment in retry)
+                        and not any(_has_phrase_loop(segment.text) for segment in retry if segment.text)):
+                    return retry
+            return segments
 
 
 # ------------------------------------------------------------ sensevoice

@@ -1,6 +1,6 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useEffect } from 'react';
 import Tabs from '@/components/base/Tabs';
-import { useStudy, useAskStream, type Flashcard, type QuizItem } from '@/hooks/useRecords';
+import { useStudy, useAskStream, type Flashcard, type QuizItem, type StudyGeneration } from '@/hooks/useRecords';
 
 interface StudyTabProps {
   sessionId: string;
@@ -16,7 +16,19 @@ const studyTabs = [
 // ── Ebbinghaus intervals (in days) ──
 const EBBINGHAUS = [1, 2, 4, 7, 15];
 
-function getReviewStorageKey(sid: string, cardIdx: number) {
+function StudyProgress({ loading, progress, cancel }: { loading: boolean; progress: StudyGeneration | null; cancel: () => void }) {
+  if (!loading && !progress) return null;
+  return (
+    <div className="flex flex-wrap gap-2 text-sm text-foreground-600" role="status">
+      {progress?.requested
+        ? `${progress.accepted} of ${progress.requested} accepted${['partial', 'cancelled'].includes(progress.status) ? ` (${progress.status})` : ''}`
+        : 'Finding distinct lecture concepts…'}
+      {loading && <button type="button" className="underline" onClick={cancel}>Cancel generation</button>}
+    </div>
+  );
+}
+
+function getReviewStorageKey(sid: string, cardIdx: number | string) {
   return `fc_review_${sid}_${cardIdx}`;
 }
 
@@ -27,18 +39,23 @@ interface ReviewState {
 
 // ── Flashcard view ──
 function FlashcardView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSeek?: (start: number) => void }) {
-  const { data, loading, error, generate, clear } = useStudy();
+  const { data, loading, error, generate, progress: generationProgress, cancel, clear } = useStudy();
   const [currentIdx, setCurrentIdx] = useState(0);
   const [flipped, setFlipped] = useState(false);
   const [reviewed, setReviewed] = useState<Set<number>>(new Set());
 
   const flashcards = data?.flashcards || [];
+  useEffect(() => {
+    const controller = new AbortController();
+    void generate(sessionId, 'flashcards', true, controller.signal);
+    return () => controller.abort();
+  }, [sessionId, generate]);
 
   const dueCount = useMemo(() => {
     const now = Date.now();
     let count = 0;
     for (let i = 0; i < flashcards.length; i++) {
-      const key = getReviewStorageKey(sessionId, i);
+      const key = getReviewStorageKey(sessionId, flashcards[i].id ?? i);
       try {
         const raw = localStorage.getItem(key);
         if (raw) {
@@ -62,7 +79,7 @@ function FlashcardView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSee
   };
 
   const recordReview = (cardIdx: number, level: number) => {
-    const key = getReviewStorageKey(sessionId, cardIdx);
+    const key = getReviewStorageKey(sessionId, flashcards[cardIdx]?.id ?? cardIdx);
     let nextInterval: number;
     if (level === 0) nextInterval = 10 * 60 * 1000; // 10 minutes
     else if (level === 1) nextInterval = 24 * 60 * 60 * 1000; // 1 day
@@ -107,7 +124,7 @@ function FlashcardView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSee
           <i className="ri-stack-line text-foreground-300 text-3xl"></i>
         </div>
         {loading ? (
-          <p className="text-sm text-foreground-400">DeepSeek is thinking…</p>
+          <StudyProgress loading={loading} progress={generationProgress} cancel={cancel} />
         ) : (
           <>
             <p className="text-sm text-foreground-400 mb-4">No flashcards generated yet</p>
@@ -129,6 +146,7 @@ function FlashcardView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSee
 
   return (
     <div className="space-y-4">
+      <StudyProgress loading={loading} progress={generationProgress} cancel={cancel} />
       <div className="flex items-center justify-between">
         <span className="text-xs text-foreground-400">
           Card {progress} / {flashcards.length}
@@ -150,6 +168,7 @@ function FlashcardView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSee
         <p className="text-base font-medium text-foreground-800 text-center leading-relaxed">
           {flipped ? card.back : card.front}
         </p>
+        {card.topic && <p className="text-xs text-foreground-500 mt-2">{card.topic} · {card.difficulty}</p>}
         <p className="text-xs text-foreground-400 mt-4">
           {flipped ? 'Click to flip back' : 'Click to reveal answer'}
         </p>
@@ -211,7 +230,12 @@ function FlashcardView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSee
 
 // ── Quiz view ──
 function QuizView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSeek?: (start: number) => void }) {
-  const { data, loading, error, generate, clear } = useStudy();
+  const { data, loading, error, generate, progress: generationProgress, cancel, clear } = useStudy();
+  useEffect(() => {
+    const controller = new AbortController();
+    void generate(sessionId, 'quiz', true, controller.signal);
+    return () => controller.abort();
+  }, [sessionId, generate]);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [selected, setSelected] = useState<number | null>(null);
   const [answers, setAnswers] = useState<(number | null)[]>([]);
@@ -294,7 +318,7 @@ function QuizView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSeek?: (
           <i className="ri-question-answer-line text-foreground-300 text-3xl"></i>
         </div>
         {loading ? (
-          <p className="text-sm text-foreground-400">DeepSeek is thinking…</p>
+          <StudyProgress loading={loading} progress={generationProgress} cancel={cancel} />
         ) : (
           <>
             <p className="text-sm text-foreground-400 mb-4">No practice quiz generated yet</p>
@@ -318,6 +342,7 @@ function QuizView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSeek?: (
 
   return (
     <div className="space-y-4">
+      <StudyProgress loading={loading} progress={generationProgress} cancel={cancel} />
       <div className="flex items-center justify-between">
         <span className="text-xs text-foreground-400">
           Week  {currentIdx + 1} / {displayQuiz.length} questions
@@ -327,6 +352,7 @@ function QuizView({ sessionId, onTimeSeek }: { sessionId: string; onTimeSeek?: (
 
       <div className="bg-background-50 border border-background-200 rounded-xl p-6">
         <p className="text-sm font-medium text-foreground-800 mb-5">{item.question}</p>
+        {item.topic && <p className="text-xs text-foreground-500 mb-3">{item.topic} · {item.difficulty}</p>}
         <div className="space-y-2">
           {item.options.map((opt, oIdx) => {
             let bg = 'bg-background-100 hover:bg-background-200';

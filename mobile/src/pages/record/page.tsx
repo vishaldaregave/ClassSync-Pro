@@ -10,7 +10,7 @@ function highlightedText(line: CaptionLine) {
   const fragments = [];
   for (const span of line.highlight_spans ?? []) {
     if (span.start < offset || span.end <= span.start || chars.slice(span.start, span.end).join('') !== span.text) continue;
-    fragments.push(chars.slice(offset, span.start).join(''), <mark key={span.start} className="bg-amber-100 text-slate-950 underline">{span.text}</mark>);
+    fragments.push(chars.slice(offset, span.start).join(''), <mark key={span.start} title={span.category?.replaceAll('_', ' ')} className="bg-amber-100 text-slate-950 underline">{span.text}</mark>);
     offset = span.end;
   }
   return [...fragments, chars.slice(offset).join('')];
@@ -44,8 +44,10 @@ export default function RecordPage() {
   const [title, setTitle] = useState(defaultTitle());
   const [aiCorrect, setAiCorrect] = useState(() => getAiDefault('aiCorrect'));
   const [smartSeg, setSmartSeg] = useState(() => getAiDefault('smartSeg'));
-  const [model, setModel] = useState<'aliyun' | 'aliyun_wu' | 'aliyun_multi'>('aliyun');
+  const [model, setModel] = useState<'aliyun' | 'aliyun_wu' | 'aliyun_multi' | 'deepgram'>('aliyun');
+  const [cloudAuthorized, setCloudAuthorized] = useState(false);
   const [translateFrom, setTranslateFrom] = useState<TransLang>('en');   // source (Transcript); off when from === to
+  const [recognitionLanguage, setRecognitionLanguage] = useState('');
   const [translateTo, setTranslateTo] = useState<TransLang>('hi');       // target (Translation)
   const [subjects, setSubjects] = useState<string[]>([]);
   const [showTags, setShowTags] = useState(false);
@@ -72,7 +74,7 @@ export default function RecordPage() {
 
   const onStart = () => {
     setJustSaved('');
-    void live.start({ title: title.trim() || defaultTitle(), aiCorrect, smartSeg, model, translateFrom, translateTo, subjects });
+    void live.start({ title: title.trim() || defaultTitle(), aiCorrect, smartSeg, model, cloudAuthorized, recognitionLanguage, translateFrom, translateTo, subjects });
   };
 
   const toggleTag = (t: string) =>
@@ -116,8 +118,14 @@ export default function RecordPage() {
                 <div className="h-full bg-accent-500 transition-all duration-100" style={{ width: `${levelPct}%` }}></div>
               </div>
               <span className="text-xs text-foreground-400">{live.status.lines} lines</span>
+              {live.status.active_provider && <span className="text-xs text-foreground-500">{live.status.active_provider}{live.status.provider_state ? ` · ${live.status.provider_state}` : ''}</span>}
             </div>
           </div>
+          {live.status.provider_error && (
+            <div className="mt-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+              {live.status.provider_error}
+            </div>
+          )}
           {(live.audioStalled || live.micMuted || live.micSilent) && (
             <div className="mt-2.5 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5">
@@ -220,7 +228,7 @@ export default function RecordPage() {
         <div>
           <label className="text-xs text-foreground-500">Recognition model</label>
           <div className="flex gap-1.5 mt-1.5">
-            {([['aliyun', 'General Speech'], ['aliyun_wu', 'Conversational'], ['aliyun_multi', 'Multilingual']] as const).map(([v, l]) => (
+            {([['aliyun', 'General Speech'], ['aliyun_wu', 'Conversational'], ['aliyun_multi', 'Multilingual'], ['deepgram', 'Deepgram Nova-3']] as const).map(([v, l]) => (
               <button key={v} onClick={() => setModel(v)}
                 className={`flex-1 px-3 py-2 rounded-xl text-xs border ${model === v ? 'bg-accent-500 text-white border-accent-500 font-medium' : 'bg-background-50 text-foreground-600 border-background-200'}`}>
                 {l}
@@ -230,7 +238,25 @@ export default function RecordPage() {
           {model === 'aliyun_multi' && (
             <p className="text-[11px] text-foreground-400 mt-1.5">Supports Indian and international language recognition, paired with live translation below</p>
           )}
+          {model === 'deepgram' && (
+            <label className="mt-2 flex items-start gap-2 text-xs text-foreground-600">
+              <input type="checkbox" checked={cloudAuthorized} onChange={(event) => setCloudAuthorized(event.target.checked)} />
+              <span>Authorize sending classroom audio to the administrator-configured Deepgram region. Confirm classroom consent first.</span>
+            </label>
+          )}
         </div>
+
+        <label className="block text-xs text-foreground-500">
+          Spoken language
+          <select value={recognitionLanguage} onChange={(event) => setRecognitionLanguage(event.target.value)}
+            className="mt-1.5 block w-full rounded-xl border border-background-200 bg-background-50 px-3 py-2 text-sm">
+            <option value="">Follow translation source</option>
+            <option value="en">English</option>
+            <option value="hi">Hindi</option>
+            <option value="mr">Marathi</option>
+            <option value="classroom">Mixed English / Hindi / Marathi</option>
+          </select>
+        </label>
 
         {/* Live translation: source (Transcript) ⇄ target (Translation); off when equal */}
         <div>

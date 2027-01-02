@@ -30,14 +30,14 @@ def _cfg():
 
 def ready():
     c = _cfg()
-    return bool(c["user"] and c["pw"])
+    return bool(c["host"] and c["user"] and c["pw"])
 
 
 def send_code(to_email, code):
     """Send a registration verification code to to_email. Raises on failure."""
     c = _cfg()
     if not ready():
-        raise RuntimeError("SMTP email service not configured (SMTP_USER/SMTP_PASS)")
+        raise RuntimeError("SMTP email service not configured (SMTP_HOST/SMTP_USER/SMTP_PASS)")
     body = (
         "You are registering for EEClass.\n\n"
         f"Verification Code: {code}\n\n"
@@ -48,6 +48,12 @@ def send_code(to_email, code):
     msg["From"] = formataddr((str(Header(c["name"], "utf-8")), c["from"]))
     msg["To"] = to_email
     ctx = ssl.create_default_context()
-    with smtplib.SMTP_SSL(c["host"], c["port"], context=ctx, timeout=15) as s:
+    if c["port"] == 465:
+        connection = smtplib.SMTP_SSL(c["host"], c["port"], context=ctx, timeout=15)
+    else:
+        connection = smtplib.SMTP(c["host"], c["port"], timeout=15)
+    with connection as s:
+        if c["port"] != 465:
+            s.starttls(context=ctx)
         s.login(c["user"], c["pw"])
         s.sendmail(c["from"], [to_email], msg.as_string())

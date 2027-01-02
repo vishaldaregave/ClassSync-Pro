@@ -29,7 +29,7 @@ recognized .text, so downstream doesn't need to run ASR again.
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -50,6 +50,7 @@ def _p(path):
 class StreamUtterance(Utterance):
     text: str = ""
     proc_s: float = 0.0
+    provider_metadata: dict = field(default_factory=dict)
 
 
 class StreamingASR:
@@ -219,6 +220,7 @@ class ProviderStreamingASR:
         self.load_s = 0.05
         self.speaking = False
         self.speech_prob = 0.0
+        self._provider_error_reported = False
 
     @property
     def rtf(self):
@@ -235,6 +237,12 @@ class ProviderStreamingASR:
         self.samples += len(frame)
         pcm_bytes = (frame * 32767.0).astype(np.int16).tobytes()
         partials, finals = self.provider.feed_pcm16k(self.session_id, pcm_bytes)
+        provider_metadata = {}
+        if self.provider.name == "deepgram":
+            provider_metadata = self.provider.result_metadata(self.provider.take_last_events(self.session_id))
+        stream_error = ""
+        if self.provider.name == "deepgram":
+            stream_error = self.provider.status(self.session_id)["error"]
 
         if partials and self.on_partial:
             self.on_partial(partials[-1])
@@ -252,17 +260,27 @@ class ProviderStreamingASR:
             start = self.seg_start
             self.buf = []
             self.seg_start = end
-            return StreamUtterance(audio=audio, start=start, end=end, text=text, proc_s=time.time() - t0)
+            return StreamUtterance(audio=audio, start=start, end=end, text=text,
+                                   proc_s=time.time() - t0, provider_metadata=provider_metadata)
+        if stream_error and not self._provider_error_reported:
+            self._provider_error_reported = True
+            raise RuntimeError(stream_error)
         return None
 
     def flush(self):
-        self.provider.close(self.session_id)
+        if self.provider.name == "deepgram":
+            self.provider.finish(self.session_id)
         finals = self.provider.finals(self.session_id)
+        provider_metadata = {}
+        if self.provider.name == "deepgram":
+            provider_metadata = self.provider.result_metadata(self.provider.take_last_events(self.session_id))
+        self.provider.close(self.session_id)
         if finals or (self.buf and len(self.buf) > 0):
             text = " ".join(finals).strip()
             end = self.samples / SR
             audio = np.concatenate(self.buf) if self.buf else np.zeros(0, dtype=np.float32)
             self.buf = []
             if text:
-                return StreamUtterance(audio=audio, start=self.seg_start, end=end, text=text, forced=True)
+                return StreamUtterance(audio=audio, start=self.seg_start, end=end, text=text, forced=True,
+                                       provider_metadata=provider_metadata)
         return None

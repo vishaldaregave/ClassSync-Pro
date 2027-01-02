@@ -4,6 +4,8 @@ If an Aliyun Bailian DashScope key is available, use the Qwen-VL vision model to
 otherwise fall back to local RapidOCR text extraction. Results are cached by image filename (both OCR and the model are slow)."""
 import os
 import json
+from functools import lru_cache
+from threading import Lock
 
 _BOARD_PROMPT = (
     "This is a photo of a classroom whiteboard or presentation slide. Identify and transcribe text, formulas, diagrams, and table contents as completely as possible, and provide a concise summary of the topic covered (for lecture notes). Output content directly without pleasantries."
@@ -31,17 +33,18 @@ def _qwen_describe(image_bytes, api_key, model="qwen-vl-max"):
     return (data["choices"][0]["message"]["content"] or "").strip()
 
 
+_OCR_LOCK = Lock()
+
+
+@lru_cache(maxsize=1)
+def _local_ocr():
+    from ocr.adapter import OCRAdapter
+    return OCRAdapter({"ocr": {"provider": "rapidocr"}})
+
+
 def _rapidocr_text(image_bytes):
-    import numpy as np
-    import cv2
-    from timetable import _get_ocr
-    img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
-    if img is None:
-        return ""
-    res, _ = _get_ocr()(img)
-    if not res:
-        return ""
-    return " ".join(t.strip() for _box, t, _c in res if t.strip())
+    with _OCR_LOCK:
+        return _local_ocr().extract_text(image_bytes)
 
 
 def recognize_board(image_bytes, cfg):
@@ -58,12 +61,12 @@ def recognize_board(image_bytes, cfg):
         return ""
 
 
-def board_content(session_dir, cfg):
+def board_content(session_dir, cfg, *, local_only=False):
     """Recognize all whiteboard shots of one class, return the merged text; cached by filename to shots/board_ocr.json."""
     shots_dir = os.path.join(session_dir, "shots")
     if not os.path.isdir(shots_dir):
         return ""
-    cache_p = os.path.join(shots_dir, "board_ocr.json")
+    cache_p = os.path.join(shots_dir, "board_ocr_local.json" if local_only else "board_ocr.json")
     cache = {}
     if os.path.exists(cache_p):
         try:
@@ -75,14 +78,16 @@ def board_content(session_dir, cfg):
     parts, changed = [], False
     for i, f in enumerate(files):
         txt = cache.get(f)
-        if txt is None:
+        if not txt:
             try:
                 with open(os.path.join(shots_dir, f), "rb") as fh:
-                    txt = recognize_board(fh.read(), cfg)
+                    contents = fh.read()
+                    txt = _rapidocr_text(contents) if local_only else recognize_board(contents, cfg)
             except Exception:
                 txt = ""
-            cache[f] = txt
-            changed = True
+            if txt and txt.strip():
+                cache[f] = txt
+                changed = True
         if txt and txt.strip():
             parts.append(f"[Whiteboard {i + 1}] {txt.strip()}")
     if changed:

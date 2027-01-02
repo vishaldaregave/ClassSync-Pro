@@ -120,6 +120,25 @@ class LLMClient:
 
         self.timeout = int(llm_cfg.get("timeout_s", 120))
         self.max_input_chars = int(llm_cfg.get("max_input_chars", 60000))
+        self._context_tokens = max(1024, int(llm_cfg.get("context_tokens", 4096)))
+        self._context_checked = False
+
+    def context_tokens(self) -> int:
+        if self.provider == "ollama" and self.is_local and not self._context_checked:
+            self._context_checked = True
+            root = urlparse(self.base_url)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalRedirectHandler())
+            try:
+                with opener.open(f"{root.scheme}://{root.netloc}/api/ps", timeout=0.5) as response:
+                    models = json.load(response).get("models", [])
+                for model in models:
+                    length = model.get("context_length")
+                    if model.get("name") == self.model and type(length) is int and length >= 1024:
+                        self._context_tokens = min(length, self._context_tokens)
+                        break
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        return self._context_tokens
 
     @property
     def is_local(self) -> bool:
@@ -179,12 +198,42 @@ class LLMClient:
         """Retry ONLY on 429 (rate limit) and 5xx (server errors)."""
         return status_code == 429 or (500 <= status_code <= 599)
 
+    def chat_schema(self, system, user, schema, *, timeout=40, max_tokens=600, think=False):
+        if self.provider != "ollama" or not self.is_local:
+            raise PermissionError("Structured study generation requires loopback Ollama")
+        if len(user) > self.max_input_chars:
+            raise ValueError("Structured input exceeds the configured limit; no text was truncated")
+        origin = urlparse(self.base_url)
+        request = urllib.request.Request(f"{origin.scheme}://{origin.netloc}/api/chat",
+            data=json.dumps({"model": self.model, "stream": False, "format": schema,
+                             "think": think, "messages": [{"role": "system", "content": system},
+                                                          {"role": "user", "content": user}],
+                             "options": {"num_ctx": self.context_tokens(), "num_predict": max_tokens,
+                                         "temperature": 0, "seed": 42}}, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalRedirectHandler())
+        with opener.open(request, timeout=min(timeout, self.timeout)) as response:
+            payload = json.loads(response.read(512 * 1024))
+        self.last_structured_stats = {key: payload.get(key) for key in (
+            "done_reason", "load_duration", "total_duration", "prompt_eval_count", "eval_count",
+        )}
+        message = payload.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            return None
+        self.last_structured_stats["thinking_chars"] = len(message.get("thinking") or "")
+        try:
+            return json.loads(message["content"])
+        except ValueError:
+            return None
+
     def chat(
         self,
         system_prompt: str,
         user_message: str,
         retries: int = 2,
         temperature: float = 0.2,
+        json_object: bool = False,
+        max_tokens: Optional[int] = None,
     ) -> Any:
         """Execute chat completion and return parsed forgiving JSON or response string."""
         if not self.ready:
@@ -202,6 +251,10 @@ class LLMClient:
             ],
             "temperature": temperature,
         }
+        if json_object and self.provider == "ollama":
+            payload["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data_bytes, headers=headers)

@@ -1,5 +1,81 @@
 # Local AI stabilization progress
 
+## Academic quality and model selection
+
+- Concept-batched study uses native local Ollama schemas and source-bound
+  answers. Explicit partial status, per-item rejections, progress and
+  cooperative cancellation cover both clients.
+- The rich synthetic fixture accepted 24 cards and 14 of 15 MCQs. The original
+  short rerun accepted only one flashcard and no validated MCQs.
+- Kept Qwen 2.5 3B after matched checks against Qwen 3 4B and Qwen 2.5 7B.
+  All used CPU inference; Whisper GPU resources and fallback remain unchanged.
+- Course synthesis preserves owned lecture and timestamp references, with
+  supplemental OCR/document/syllabus provenance. Practice output is marked
+  as such, not an examination prediction. See [ACADEMIC_EVAL.md](ACADEMIC_EVAL.md).
+
+## Academic intelligence follow-up
+
+- Live captions emit scored academic span categories without inference calls.
+- Provider-independent term edits retain reversible source text, timestamps
+  and confidence metadata through smart segmentation.
+- Long summaries preserve a source-excerpt section for each bounded batch.
+  Study material validates answers against exact source excerpts and caches
+  by the saved transcript. Local tutor answers are verified transcript quotes.
+- The desktop shared transcript rendered four annotated categories; mobile
+  mounted. Full physical-device and educational acceptance remain pending.
+- Reproduction and measured limitations: [ACADEMIC_EVAL.md](ACADEMIC_EVAL.md).
+
+## CUDA recovery follow-up
+
+- CUDA speech inference is now verified in both Small INT8_FLOAT16 and FP16
+  on the recovered RTX 3050. No NVIDIA reinstall was needed.
+- Keep Small CUDA INT8_FLOAT16, automatic previews and CPU fallback for the
+  live demo. Optional `ASR_MODEL` selects a preloaded checkpoint; Turbo is
+  an opt-in Hindi experiment, not the multilingual default.
+- Removed the duration-based token limit from final decodes after a matched
+  Hindi ablation. Short previews still have a token guard.
+- CUDA Whisper and CPU Ollama completed concurrent test runs. Larger classroom,
+  offline, multilingual and sustained-load gates remain open.
+- 79 backend tests and both mounted frontend production builds passed.
+
+## CUDA recovery and acceptance iteration — January 1, 2027
+
+- The RTX 3050 did not enumerate as a present Windows device; the cached runtime
+  DLLs resolved, so no runtime or driver was changed. CPU fallback remains.
+- Added opt-in bounded previews and fixed highlight offsets after line edits.
+  Automatic CPU preview policy remains unchanged. See [PERF.md](PERF.md).
+- Added two checksummed FLEURS Hindi clips to the reproducible fetch protocol;
+  these are read speech, not proof of classroom multilingual accuracy.
+- Local summary and study jobs defer during active captions and allow one
+  in-flight job. Oversized lecture summaries use bounded timestamped chunks
+  and request JSON from Ollama. Academic Q&A is not covered by that admission cap.
+- 78 backend tests passed. Both deployment-prefix builds passed and rendered the
+  ClassSync application shell in a loopback headless browser. Only component
+  and smoke acceptance was verified. Recovery steps and results are in
+  [ENGINEERING_CHECKPOINT.md](ENGINEERING_CHECKPOINT.md).
+
+## January 1, 2027 ? classroom acceptance checkpoint
+
+- Preserved the working tree as a local binary patch against `de150a1` plus copies
+  of untracked files; checked the patch against the original working tree.
+- Baseline: 72 backend tests passed, both frontend production builds passed, and
+  `pip check` found no broken requirements. Preflight executed Whisper Small,
+  Silero, ERes2NetV2, RapidOCR, Tesseract, and Ollama Qwen 2.5 3B using existing assets.
+- After changes: 73 backend tests passed. Direct Whisper captions report padded
+  VAD buffering, speaker processing, ASR queue/decode, correction and highlight
+  stages. Rejected speech invalidates any pending preview for it. The replay
+  checks caption order and live/saved text, highlight spans and timings.
+- Both requested CUDA modes fell back to CPU. Do not treat NVIDIA enumeration
+  or a mocked recovery test as evidence of GPU execution.
+- On one repeated synthetic English clip, CPU `auto` yielded 2.16 s P95 to the
+  last final caption at WebSocket receipt; forced previews yielded 3.53 s P95.
+  CPU `auto` had no partial captions. A separate clip verified one highlighted
+  caption matched between live delivery and persistence. See [PERF.md](PERF.md).
+- [CLASSROOM_ACCEPTANCE.md](CLASSROOM_ACCEPTANCE.md) tracks acceptance gates;
+  [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) lists unverified capabilities.
+
+## Earlier stabilization checkpoint
+
 ## Setup and startup (Windows)
 
 From the repository root, run `.\scripts\setup-local-ai.ps1 -SkipOllama`.

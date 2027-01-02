@@ -87,6 +87,7 @@ interface FetchOptions {
   method?: string;
   body?: string | FormData;
   headers?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export async function apiFetch<T = unknown>(path: string, options: FetchOptions = {}): Promise<T> {

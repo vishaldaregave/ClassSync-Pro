@@ -21,6 +21,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.normpath(os.path.join(HERE, "..", "data", "emphasis_words.json"))
+ACADEMIC_RULES = (
+    ("exam", 4, r"\b(?:on the (?:exam|test)|exam (?:hint|question)|for the exam)\b"),
+    ("deadline", 4, r"\b(?:due|deadline (?:is|for))\s+(?:on\s+|by\s+)?(?:next\s+)?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|tomorrow|tonight|\d{1,2}(?:[/:.-]\d{1,2})?)(?:\s+at\s+\d{1,2}(?::\d{2})?(?:\s*[ap]m)?)?\b"),
+    ("assignment", 3, r"\b(?:submit|complete|finish|turn in)\s+(?:the\s+|your\s+)?(?:assignment|homework|lab report|problem set)(?:\s+\d+)?\b"),
+    ("announcement", 3, r"\b(?:class|lecture|lab|exam)\s+(?:is|has been)\s+(?:cancelled|canceled|rescheduled|moved|postponed)\b"),
+    ("formula", 3, r"\b[A-Za-z][A-Za-z0-9_]{0,8}\s*=\s*(?:[A-Za-z][A-Za-z0-9_]{0,9}|[0-9]+(?:\.\d+)?)(?:\s*[+*/^−-]\s*[A-Za-z0-9_]+){0,4}\b"),
+)
+ACADEMIC_PATTERNS = tuple((category, score, re.compile(pattern, re.IGNORECASE))
+                          for category, score, pattern in ACADEMIC_RULES)
+REASON_TYPES = {"strong_cue": ("emphasis", 3), "medium_cue": ("concept", 2),
+                "definition": ("definition", 4), "deadline": ("deadline", 3)}
 
 
 def _clean_tokens(s: str) -> List[str]:
@@ -34,6 +45,25 @@ def _jaccard_similarity(a: str, b: str) -> float:
     if not set_a or not set_b:
         return 0.0
     return len(set_a & set_b) / len(set_a | set_b)
+
+
+def rematch_spans(text, spans):
+    """Re-anchor existing literal highlights to revised text."""
+    candidates = {}
+    for span in spans or ():
+        cue = span.get("text", "")
+        reason = span.get("reason", "")
+        if not cue or not reason:
+            continue
+        for match in re.finditer(r"(?<!\w)" + re.escape(cue) + r"(?!\w)", text, re.IGNORECASE):
+            candidates.setdefault((match.start(), match.end()), span)
+    result = []
+    end = 0
+    for (start, stop), span in sorted(candidates.items(), key=lambda item: (item[0][0], -item[0][1])):
+        if start >= end:
+            result.append({**span, "start": start, "end": stop, "text": text[start:stop]})
+            end = stop
+    return result[:4]
 
 
 class Highlighter:
@@ -57,20 +87,29 @@ class Highlighter:
         if not self.enabled:
             return []
         candidates = []
+        for category, score, pattern in ACADEMIC_PATTERNS:
+            for match in pattern.finditer(text):
+                if not re.search(r"\b(?:not|never|might|may)\s+(?:\w+\s+){0,3}$", text[max(0, match.start() - 42):match.start()], re.IGNORECASE):
+                    candidates.append((match.start(), match.end(), category, score, "academic_context"))
         for reason in reasons:
             category, separator, cue = reason.partition(":")
-            if separator and cue:
+            if separator and cue and category in REASON_TYPES:
+                label, score = REASON_TYPES[category]
                 for match in re.finditer(r"(?<!\w)" + re.escape(cue) + r"(?!\w)", text, re.IGNORECASE):
-                    candidates.append((match.start(), match.end(), category))
+                    candidates.append((match.start(), match.end(), label, score, category))
+        repeated = "repeated_emphasis" in reasons
         for pattern in self.terms:
-            candidates.extend((match.start(), match.end(), "course_term") for match in pattern.finditer(text))
-        spans = []
-        last_end = 0
-        for start, end, reason in sorted(candidates, key=lambda candidate: (candidate[0], -candidate[1])):
-            if start >= last_end:
-                spans.append({"start": start, "end": end, "text": text[start:end], "reason": reason})
-                last_end = end
-        return spans
+            candidates.extend((match.start(), match.end(), "repeated_concept" if repeated else "terminology",
+                               3 if repeated else 2, "repeated_emphasis" if repeated else "course_term")
+                              for match in pattern.finditer(text))
+        chosen = []
+        for start, end, category, score, reason in sorted(candidates, key=lambda item: (-item[3], item[0] - item[1], item[0])):
+            if all(end <= other["start"] or start >= other["end"] for other in chosen):
+                chosen.append({"start": start, "end": end, "text": text[start:end], "reason": reason,
+                               "category": category, "score": score})
+                if len(chosen) == 4:
+                    break
+        return sorted(chosen, key=lambda span: span["start"])
 
     def _load_rules(self) -> None:
         if os.path.exists(self.data_path):
@@ -152,7 +191,7 @@ class Highlighter:
                     score += 1
                     reasons.append("repeated_emphasis")
                     break
-        self.recent.append((t_sec, text_lower))
+        self.recent = (self.recent + [(t_sec, text_lower)])[-128:]
 
         if score < self.key_score:
             return None, score, reasons

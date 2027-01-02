@@ -21,6 +21,8 @@ COURSE_ALIASES = {
     "my sequel": ("mysql", re.compile(r"\b(database|query|sql|server)\b", re.IGNORECASE)),
     "pie torch": ("pytorch", re.compile(r"\b(tensor|python|training|model)\b", re.IGNORECASE)),
     "dead lock": ("deadlock", re.compile(r"\b(thread|process|mutex|resource)\b", re.IGNORECASE)),
+    "round robbin": ("round robin", re.compile(r"\b(schedul\w*|quantum|cpu|process)\b", re.IGNORECASE)),
+    "see pee you": ("cpu", re.compile(r"\b(processor|schedul\w*|instruction|cache)\b", re.IGNORECASE)),
 }
 
 
@@ -123,6 +125,10 @@ class TermFixer:
         self.terms.sort(key=lambda x: len(x), reverse=True)
 
     def fix(self, text: str) -> Tuple[str, str, List[Tuple[str, str]]]:
+        raw, corrected, details = self.fix_with_details(text)
+        return raw, corrected, [(edit["original"], edit["replacement"]) for edit in details]
+
+    def fix_with_details(self, text: str):
         """Perform term correction while retaining raw text and corrected text separately.
 
         Returns:
@@ -133,8 +139,16 @@ class TermFixer:
             return text, text, []
 
         raw_text = text
-        changes: List[Tuple[str, str]] = []
+        changes = []
         tokens = re.findall(r"\w+|[^\w\s]|\s+", text)
+        offsets = [0]
+        for token in tokens:
+            offsets.append(offsets[-1] + len(token))
+
+        def record(start, stop, replacement, method, confidence):
+            changes.append({"start": offsets[start], "end": offsets[stop],
+                            "original": text[offsets[start]:offsets[stop]], "replacement": replacement,
+                            "method": method, "confidence": confidence})
 
         out_tokens: List[str] = []
         i = 0
@@ -170,23 +184,27 @@ class TermFixer:
                 if phrase_lower in self._term_map:
                     canonical = self._term_map[phrase_lower]
                     if phrase != canonical:
-                        changes.append((phrase, canonical))
+                        record(i, next_idx, canonical, "vocabulary", 1.0)
                     out_tokens.append(canonical)
                     i = next_idx
                     matched = True
                     break
 
                 alias = COURSE_ALIASES.get(phrase_lower) if self.fuzzy else None
-                if alias and alias[0] in self._term_map and alias[1].search(raw_text):
+                left, right = offsets[i], offsets[next_idx]
+                before = re.split(r"[.!?;\n]", raw_text[max(0, left - 64):left])[-1]
+                after = re.split(r"[.!?;\n]", raw_text[right:right + 64])[0]
+                local_context = before + " " + after
+                if alias and alias[0] in self._term_map and alias[1].search(local_context):
                     canonical = self._term_map[alias[0]]
-                    changes.append((phrase, canonical))
+                    record(i, next_idx, canonical, "contextual_alias", 0.9)
                     out_tokens.append(canonical)
                     i = next_idx
                     matched = True
                     break
 
                 # Fuzzy / Phonetic match (never strip valid English plural suffixes)
-                if self.fuzzy and phrase_lower.isascii() and len(phrase_lower) >= 5:
+                if self.fuzzy and alias is None and " " in phrase_lower and phrase_lower.isascii() and len(phrase_lower) >= 8:
                     p_key = _phonetic_key(phrase_lower)
                     candidates = self._phonetic_map.get(p_key, [])
                     matches = []
@@ -201,7 +219,7 @@ class TermFixer:
                     matches.sort()
                     if matches and (len(matches) == 1 or matches[0][0] < matches[1][0]):
                         candidate = matches[0][1]
-                        changes.append((phrase, candidate))
+                        record(i, next_idx, candidate, "phonetic_phrase", 0.8)
                         out_tokens.append(candidate)
                         i = next_idx
                         matched = True

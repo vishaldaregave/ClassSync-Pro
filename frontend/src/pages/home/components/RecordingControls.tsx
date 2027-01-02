@@ -52,11 +52,13 @@ interface RecordingControlsProps {
     toWord: boolean;
     courseId: string | null;
     model: ASRModelType | string;
+    cloudAuthorized: boolean;
     title: string;
     aiCorrect: boolean;
     smartSeg: boolean;
     separateMulti: boolean;
     translateFrom: TransLang;
+    recognitionLanguage: string;
     translateTo: TransLang;
     subjects: string[];
   }) => void;
@@ -118,6 +120,7 @@ export default function RecordingControls({
   const [device, setDevice] = useState<string | null>(null);
   const [sensitivity, setSensitivity] = useState<'std' | 'high' | 'max'>(defaults.sensitivity);
   const [model, setModel] = useState<ASRModelType>(defaults.model);
+  const [cloudAuthorized, setCloudAuthorized] = useState(false);
   const [toWord] = useState(defaults.toWord);   // No more inline toggle, use the settings default (off by default)
   const [courseId] = useState<string>('');   // Inline course binding is now handled by subject tags, so this stays empty
   const [shotState, setShotState] = useState<'' | 'busy' | 'ok' | 'err'>('');
@@ -140,6 +143,7 @@ export default function RecordingControls({
   const [smartSeg, setSmartSeg] = useState(defaults.smartSeg);     // AI smart sentence splitting (defaults from settings)
   const [separateMulti, setSeparateMulti] = useState(false);       // experimental: split simultaneous speakers (GPU separation)
   const [translateFrom, setTranslateFrom] = useState(defaults.translateFrom);   // source language; off when from === to
+  const [recognitionLanguage, setRecognitionLanguage] = useState('');
   const [translateTo, setTranslateTo] = useState(defaults.translateTo);         // target language; default follows the UI language
   const [subjects, setSubjects] = useState<string[]>([]);         // Checked subject tags
   const [subjOpen, setSubjOpen] = useState(false);                // Whether the subject-tag dropdown is expanded
@@ -206,7 +210,7 @@ export default function RecordingControls({
                   if (e.key !== 'Enter' || starting) return;   // allow while the socket is still connecting; start() waits for it
                   // Viewing a saved session: Enter renames it (don't accidentally start a new recording).
                   if (renameSid) { void doRename(); return; }
-                  onStart({ device: effectiveDevice, sensitivity, toWord, courseId: courseId || null, model, title: courseName.trim() || defaultCourseName(), aiCorrect, smartSeg, separateMulti, translateFrom, translateTo, subjects });
+                  onStart({ device: effectiveDevice, sensitivity, toWord, courseId: courseId || null, model, title: courseName.trim() || defaultCourseName(), aiCorrect, smartSeg, separateMulti, recognitionLanguage, translateFrom, translateTo, subjects });
                 }}
                 placeholder={t('course_name_e_g_calculus_lecture_3')}
                 title={renameSid ? t('rename_this_session_press_enter_to_save') : t('this_class_s_name_edit_it_directly')}
@@ -226,7 +230,7 @@ export default function RecordingControls({
               )}
               <button
                 data-guide="rec-start"
-                onClick={() => onStart({ device: effectiveDevice, sensitivity, toWord, courseId: courseId || null, model, title: courseName.trim() || defaultCourseName(), aiCorrect, smartSeg, separateMulti, translateFrom, translateTo, subjects })}
+                onClick={() => onStart({ device: effectiveDevice, sensitivity, toWord, courseId: courseId || null, model, cloudAuthorized, title: courseName.trim() || defaultCourseName(), aiCorrect, smartSeg, separateMulti, recognitionLanguage, translateFrom, translateTo, subjects })}
                 disabled={starting}
                 className="flex items-center gap-2 px-5 py-2.5 bg-primary-500 text-background-50 rounded-full text-sm font-semibold hover:bg-primary-600 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
               >
@@ -343,6 +347,9 @@ export default function RecordingControls({
               <span className="text-xs text-foreground-400 font-mono">
                 {status.lines} {t('lines')}
               </span>
+              {status.active_provider && (
+                <span className="text-xs text-foreground-500">{status.active_provider}{status.provider_state ? ` · ${status.provider_state}` : ''}</span>
+              )}
               {status.speakers.length > 1 && (
                 <span className="text-xs text-primary-500 font-mono">
                   {status.speakers.length} {t('speakers')}
@@ -367,6 +374,13 @@ export default function RecordingControls({
               ]}
             />
 
+            {model === 'deepgram' && (
+              <label className="basis-full inline-flex items-start gap-2 text-xs text-foreground-600">
+                <input type="checkbox" checked={cloudAuthorized} onChange={(event) => setCloudAuthorized(event.target.checked)} />
+                <span>Authorize sending classroom audio to the administrator-configured Deepgram region. Confirm classroom consent first.</span>
+              </label>
+            )}
+
             <Select
               value={model}
               onChange={(v) => setModel(v as ASRModelType)}
@@ -378,6 +392,7 @@ export default function RecordingControls({
                 { value: 'indicconformer', label: 'IndicConformer (Local AI4Bharat)' },
                 { value: 'sarvam', label: 'Sarvam Streaming (Saaras v3)' },
                 { value: 'bhashini', label: 'Bhashini (ULCA Pipeline)' },
+                { value: 'deepgram', label: 'Deepgram Nova-3 (Online)' },
                 { value: 'zipformer', label: 'Zipformer (Streaming)' },
                 ...(isAdmin ? [
                   { value: 'sensevoice', label: 'SenseVoice (Legacy)' },
@@ -385,6 +400,19 @@ export default function RecordingControls({
               ]}
             />
 
+            {model === 'whisper' && (
+              <label className="inline-flex items-center gap-1 text-xs">
+                Spoken language
+                <select value={recognitionLanguage} onChange={(event) => setRecognitionLanguage(event.target.value)}
+                  className="rounded-full border border-background-200 bg-background-100 px-2 py-2 text-xs">
+                  <option value="">Follow translation source</option>
+                  <option value="en">English</option>
+                  <option value="hi">Hindi</option>
+                  <option value="mr">Marathi</option>
+                  <option value="classroom">Mixed English / Hindi / Marathi</option>
+                </select>
+              </label>
+            )}
             {/* Live translation: [source] ⇄ [target]. Off when source === target. */}
             <div className="inline-flex items-center gap-1" title={t('add_a_translated_caption_line_left_spoken_lan')}>
               <Select
@@ -576,6 +604,11 @@ export default function RecordingControls({
         <div className="bg-amber-50 dark:bg-amber-950/40 border-t border-amber-200 dark:border-amber-900/60 px-4 py-1.5 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
           <i className="ri-time-line"></i>
           {t('captions_are_lagging_speech_backlog_segments_', { backlog: status.backlog })}
+        </div>
+      )}
+      {status.provider_error && (
+        <div className="bg-amber-50 border-t border-amber-200 px-4 py-1.5 text-xs text-amber-800">
+          {status.provider_error}
         </div>
       )}
 

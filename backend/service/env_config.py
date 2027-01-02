@@ -31,7 +31,12 @@ def apply_environment(cfg):
         ("PUBLIC_MODE", "server", "public", _boolean),
         ("RECORDS_DIR", "server", "records_dir", lambda path: str((BACKEND_DIR / path).resolve())),
         ("ASR_BACKEND", "asr", "backend", str.lower),
+        ("ASR_MODEL", "asr", "model", str),
         ("ASR_DEVICE", "asr", "device", str.lower),
+        ("ASR_CUDA_COMPUTE_TYPE", "asr", "cuda_compute_type", str.lower),
+        ("ASR_CPU_THREADS", "asr", "cpu_threads", int),
+        ("ASR_PREVIEW_MODE", "asr", "preview_mode", str.lower),
+        ("ASR_MAX_PENDING_SEGMENTS", "asr", "max_pending_segments", int),
         ("DATA_RESIDENCY_REGION", "privacy", "data_residency_region", str.lower),
         ("ALLOW_CROSS_BORDER_TRANSFER", "privacy", "allow_cross_border", _boolean),
     )

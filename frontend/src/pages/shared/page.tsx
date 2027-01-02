@@ -9,6 +9,7 @@ import { fmtDuration } from '@/hooks/useRecords';
 import type { TranscriptLine } from '@/hooks/useRecords';
 import { exportWord } from '@/lib/exportWord';
 import { useT } from '@/lib/i18n';
+import HighlightedCaption from '@/components/feature/HighlightedCaption';
 
 const KIND_STYLE: Record<string, string> = {
   key: 'bg-[linear-gradient(transparent_20%,#fef08a_20%)] box-decoration-clone px-0.5',
@@ -29,14 +30,30 @@ export default function SharedPage() {
   const t = useT();
 
   useEffect(() => {
-    fetch(`${SERVICE_ORIGIN}/api/shared/${encodeURIComponent(key)}`)
-      .then(async (r) => {
-        const j = await r.json();
-        if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
-        return j as Shared;
-      })
-      .then(setData)
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    const controller = new AbortController();
+    let pending = false;
+    setData(null);
+    setError('');
+    const refresh = async () => {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const response = await fetch(`${SERVICE_ORIGIN}/api/shared/${encodeURIComponent(key)}`, {
+          signal: controller.signal, cache: 'no-store',
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+        setData(body as Shared);
+        setError('');
+      } catch (error) {
+        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : String(error));
+      } finally {
+        pending = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 5000);
+    return () => { controller.abort(); window.clearInterval(timer); };
   }, [key]);
 
   const title = data?.meta?.title || data?.sid?.replace(/^\d{4}-\d{2}-\d{2}_\d{4}_?/, '') || t('class_record');
@@ -104,8 +121,8 @@ export default function SharedPage() {
             <div key={l.id} className={l.new_para ? 'pt-2' : ''}>
               <span className="text-xs text-foreground-400 font-mono mr-2">{l.ts}</span>
               <span className="text-xs font-medium text-accent-600 mr-2">{l.speaker}</span>
-              <span className={`text-sm leading-relaxed text-foreground-700 ${KIND_STYLE[l.kind ?? ''] ?? ''}`}>
-                {l.text}
+              <span className={`text-sm leading-relaxed text-foreground-700 ${l.highlight_spans?.length ? '' : KIND_STYLE[l.kind ?? ''] ?? ''}`}>
+                <HighlightedCaption text={l.text} spans={l.highlight_spans} />
               </span>
             </div>
           ))}

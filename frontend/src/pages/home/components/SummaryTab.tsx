@@ -1,10 +1,13 @@
 import { useState } from 'react';
 import { useT } from '@/lib/i18n';
 import MathText from '@/components/base/MathText';
+import type { SummaryEvidenceSection } from '@/hooks/useLiveCaption';
 
 interface SummaryTabProps {
   summary: string;
   keyPoints: string[];
+  evidenceSections?: SummaryEvidenceSection[];
+  onSeekEvidence?: (seconds: number) => void;
   corrections?: string[];
   /** Original error strings already one-click-replaced; hide these entries from the list */
   appliedCorrections?: string[];
@@ -36,6 +39,8 @@ export function parseCorrection(s: string): { from: string; to: string } | null 
 export default function SummaryTab({
   summary,
   keyPoints,
+  evidenceSections,
+  onSeekEvidence,
   corrections,
   transcriptText,
   appliedCorrections,
@@ -81,6 +86,24 @@ export default function SummaryTab({
   };
   return (
     <div className="space-y-5">
+      {!!evidenceSections?.length && (
+        <details className="bg-background-50 border border-background-200 rounded-xl p-4">
+          <summary className="cursor-pointer text-sm font-semibold">Transcript excerpts behind the AI summary</summary>
+          {evidenceSections.map((section) => (
+            <section key={section.first_line_id} className="mt-3 text-sm">
+              <h3 className="text-xs font-semibold">Lines {section.first_line_id}–{section.last_line_id}</h3>
+              {section.evidence.map((item) => (
+                <blockquote key={`${item.line_id}-${item.quote}`} className="mt-1">
+                  <button type="button" className="underline mr-2" onClick={() => onSeekEvidence?.(item.start)}>
+                    {item.ts || `Line ${item.line_id}`}
+                  </button>
+                  {item.quote}
+                </blockquote>
+              ))}
+            </section>
+          ))}
+        </details>
+      )}
       {error && (
         <div className="bg-red-50 border border-red-200 rounded-xl p-4">
           <p className="text-xs text-red-700 leading-relaxed">

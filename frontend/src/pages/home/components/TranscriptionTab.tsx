@@ -11,18 +11,7 @@ import { useT } from '@/lib/i18n';
 import ClassFileLibrary, { type ClassFile } from '@/components/feature/ClassFileLibrary';
 import DocPanel from '@/components/feature/DocPanel';
 import { downloadSubtitle, hasSubtitleTiming, type SubtitleFormat } from '@/lib/exportSubtitle';
-
-function highlightedText(line: TranscriptLine) {
-  const chars = Array.from(line.text);
-  let offset = 0;
-  const fragments = [];
-  for (const span of line.highlight_spans ?? []) {
-    if (span.start < offset || span.end <= span.start || chars.slice(span.start, span.end).join('') !== span.text) continue;
-    fragments.push(chars.slice(offset, span.start).join(''), <mark key={span.start} className="bg-amber-100 text-slate-950 underline">{span.text}</mark>);
-    offset = span.end;
-  }
-  return [...fragments, chars.slice(offset).join('')];
-}
+import HighlightedCaption from '@/components/feature/HighlightedCaption';
 
 type RecordingStatus = 'idle' | 'recording' | 'paused';
 
@@ -519,7 +508,7 @@ export default function TranscriptionTab({
                               } ${showPlayer ? 'cursor-pointer hover:text-accent-700' : ''}`}
                               title={showPlayer ? t('jump_to_this_line_s_audio') : undefined}
                             >
-                              {highlightedText(l)}
+                              <HighlightedCaption text={l.text} spans={l.highlight_spans} />
                             </span>
                             {/* The Edit button -> enter line-by-line editing */}
                             {canEdit && (

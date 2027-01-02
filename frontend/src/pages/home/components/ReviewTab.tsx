@@ -2,17 +2,18 @@
  * Review: flashcards (with Ebbinghaus scheduling), self-test questions, and asking DeepSeek follow-ups about this session.
  * The transcript is just raw material; what you can self-test on is what review really needs.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { AskCite, Flashcard, QuizItem } from '@/hooks/useLibrary';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { AskCite, Flashcard, QuizItem, StudyGeneration, StudyOptions } from '@/hooks/useLibrary';
 import { useT } from '@/lib/i18n';
 
 interface ReviewTabProps {
   sid: string;
   title: string;
   hasLines: boolean;
-  onStudy: (sid: string, mode: 'flashcards' | 'quiz', title?: string) => Promise<{
+  onStudy: (sid: string, mode: 'flashcards' | 'quiz', title?: string, cachedOnly?: boolean, options?: StudyOptions) => Promise<{
     flashcards?: Flashcard[];
     quiz?: QuizItem[];
+    generation?: StudyGeneration;
   }>;
   onAsk: (
     sid: string,
@@ -34,14 +35,14 @@ interface CardState {
 
 const stateKey = (sid: string) => `flash_${sid}`;
 
-function loadState(sid: string): Record<number, CardState> {
+function loadState(sid: string): Record<string, CardState> {
   try {
     return JSON.parse(localStorage.getItem(stateKey(sid)) || '{}');
   } catch {
     return {};
   }
 }
-function saveState(sid: string, s: Record<number, CardState>) {
+function saveState(sid: string, s: Record<string, CardState>) {
   localStorage.setItem(stateKey(sid), JSON.stringify(s));
 }
 
@@ -55,7 +56,7 @@ export default function ReviewTab({
   const [cards, setCards] = useState<Flashcard[]>([]);
   const [idx, setIdx] = useState(0);
   const [flipped, setFlipped] = useState(false);
-  const [cardState, setCardState] = useState<Record<number, CardState>>({});
+  const [cardState, setCardState] = useState<Record<string, CardState>>({});
   const [loadingCards, setLoadingCards] = useState(false);
 
   // ---- Self-test ----
@@ -70,50 +71,81 @@ export default function ReviewTab({
   const [asking, setAsking] = useState(false);
 
   const [error, setError] = useState('');
+  const controllerRef = useRef<AbortController | null>(null);
+  const [progress, setProgress] = useState<StudyGeneration | null>(null);
 
   useEffect(() => {
     setCards([]); setQuiz([]); setChat([]); setIdx(0); setFlipped(false);
     setPicked({}); setError('');
     setCardState(loadState(sid));
+    setProgress(null);
+    return () => controllerRef.current?.abort();
   }, [sid]);
+
+  useEffect(() => {
+    if (!sid || !hasLines) return;
+    let active = true;
+    void onStudy(sid, 'flashcards', undefined, true)
+      .then((result) => { if (active) setCards((existing) => existing.length ? existing : result.flashcards ?? []); })
+      .catch(() => {});
+    void onStudy(sid, 'quiz', undefined, true)
+      .then((result) => { if (active) setQuiz((existing) => existing.length ? existing : result.quiz ?? []); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [sid, hasLines, onStudy]);
 
   const dueCount = useMemo(() => {
     const now = Date.now();
-    return cards.filter((_, i) => (cardState[i]?.due ?? 0) <= now).length;
+    return cards.filter((card, i) => (cardState[card.id ?? i]?.due ?? 0) <= now).length;
   }, [cards, cardState]);
 
   const genCards = useCallback(async () => {
+    if (controllerRef.current) return;
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setProgress(null);
     setLoadingCards(true);
     setError('');
     try {
-      const j = await onStudy(sid, 'flashcards', title);
+      const j = await onStudy(sid, 'flashcards', title, false, { signal: controller.signal, onProgress: setProgress });
+      if (controller.signal.aborted) return;
+      setProgress(j.generation ?? null);
       setCards(j.flashcards ?? []);
       setIdx(0);
       setFlipped(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
     } finally {
+      controllerRef.current = null;
       setLoadingCards(false);
     }
   }, [sid, title, onStudy]);
 
   const genQuiz = useCallback(async () => {
+    if (controllerRef.current) return;
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setProgress(null);
     setLoadingQuiz(true);
     setError('');
     try {
-      const j = await onStudy(sid, 'quiz', title);
+      const j = await onStudy(sid, 'quiz', title, false, { signal: controller.signal, onProgress: setProgress });
+      if (controller.signal.aborted) return;
+      setProgress(j.generation ?? null);
       setQuiz(j.quiz ?? []);
       setPicked({});
       setWrongOnly(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
     } finally {
+      controllerRef.current = null;
       setLoadingQuiz(false);
     }
   }, [sid, title, onStudy]);
 
   const grade = (level: 'again' | 'hard' | 'good') => {
-    const cur = cardState[idx] ?? { step: 0, due: 0 };
+    const key = cards[idx]?.id ?? idx;
+    const cur = cardState[key] ?? { step: 0, due: 0 };
     let next: CardState;
     if (level === 'again') next = { step: 0, due: Date.now() + AGAIN_MS };
     else if (level === 'hard') next = { step: 1, due: Date.now() + LADDER[0] * 86400000 };
@@ -121,7 +153,7 @@ export default function ReviewTab({
       const step = Math.min(cur.step + 1, LADDER.length);
       next = { step, due: Date.now() + LADDER[step - 1] * 86400000 };
     }
-    const s = { ...cardState, [idx]: next };
+    const s = { ...cardState, [key]: next };
     setCardState(s);
     saveState(sid, s);
     setFlipped(false);
@@ -181,6 +213,17 @@ export default function ReviewTab({
         ))}
       </div>
 
+      {(loadingCards || loadingQuiz || progress) && (
+        <div className="flex items-center gap-3 text-sm" role="status">
+          {progress?.requested
+            ? `${progress.accepted} of ${progress.requested} accepted${progress.status === 'partial' ? ' (partial result)' : ''}`
+            : 'Finding distinct lecture concepts…'}
+          {(loadingCards || loadingQuiz) && <button type="button" className="underline" onClick={() => {
+            controllerRef.current?.abort();
+            setProgress(null);
+          }}>Cancel generation</button>}
+        </div>
+      )}
       {error && (
         <div className="bg-red-50 border border-red-200 rounded-xl p-3">
           <p className="text-xs text-red-700">{error}</p>
@@ -222,6 +265,7 @@ export default function ReviewTab({
                 className="min-h-[180px] flex flex-col items-center justify-center text-center p-6 bg-background-100 rounded-xl cursor-pointer select-none"
               >
                 <p className="text-base text-foreground-800 leading-relaxed">{card?.front}</p>
+                {card?.topic && <p className="text-xs text-foreground-500 mt-1">{card.topic} · {card.difficulty}</p>}
                 {flipped && (
                   <>
                     <div className="w-16 h-px bg-background-300 my-4"></div>
@@ -303,6 +347,7 @@ export default function ReviewTab({
                     <div key={i}>
                       <p className="text-sm text-foreground-800 mb-2">
                         {i + 1}. {it.question}
+                        {it.topic && <span className="block text-xs text-foreground-500">{it.topic} · {it.difficulty}</span>}
                       </p>
                       <div className="space-y-1.5">
                         {it.options.map((opt, oi) => {

@@ -51,17 +51,32 @@ def extract_text(path, ext):
             with open(path, encoding="utf-8", errors="ignore") as f:
                 return f.read()[:MAX_TEXT]
         if ext == ".pdf":
-            out = subprocess.run(["pdftotext", "-layout", "-q", path, "-"],
-                                 capture_output=True, timeout=120)
-            return out.stdout.decode("utf-8", "ignore")[:MAX_TEXT]
+            try:
+                out = subprocess.run(["pdftotext", "-layout", "-q", path, "-"],
+                                     capture_output=True, timeout=120)
+                if out.returncode == 0 and out.stdout.strip():
+                    return out.stdout.decode("utf-8", "ignore")[:MAX_TEXT]
+            except FileNotFoundError:
+                pass
+            import pymupdf
+            with pymupdf.open(path) as document:
+                pieces, size = [], 0
+                for page in document:
+                    text = page.get_text()
+                    pieces.append(text[:MAX_TEXT - size])
+                    size += len(text)
+                    if size >= MAX_TEXT:
+                        break
+                return "\n".join(pieces)[:MAX_TEXT]
         if ext == ".docx":
             with zipfile.ZipFile(path) as z:
                 return _xml_text(z.read("word/document.xml"))[:MAX_TEXT]
         if ext == ".pptx":
             parts = []
             with zipfile.ZipFile(path) as z:
-                names = sorted(n for n in z.namelist()
-                               if re.match(r"ppt/slides/slide\d+\.xml$", n))
+                names = sorted((name for name in z.namelist()
+                                if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)),
+                               key=lambda name: int(re.search(r"(\d+)\.xml$", name)[1]))
                 for n in names:
                     parts.append(_xml_text(z.read(n)))
             return "\n\n".join(parts)[:MAX_TEXT]
@@ -143,6 +158,13 @@ def _terms(s):
             if bg not in _STOP:
                 out.add(bg)
     return out
+
+
+def lexical_index(name, text):
+    from collections import Counter
+    candidates = Counter(re.findall(r"[^\W_]{3,}", text.casefold()))
+    keywords = [word for word, _ in candidates.most_common() if word not in _STOP][:30]
+    return {"topic": name, "keywords": keywords, "summary": ""}
 
 
 def score_file(transcript_terms, idx, name=""):

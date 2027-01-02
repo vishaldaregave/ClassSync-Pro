@@ -303,7 +303,7 @@ export default function CourseDetailPage() {
 
         {/* ===== Course summary ===== */}
         {tab === 'summary' && summary?.no_transcript && !loading && (
-          <NoTranscriptAI kind={t('course_summary')} onGen={() => void loadTab('summary', { aiOnly: true })} />
+          <p className="text-sm text-foreground-500">Add an authorized lecture transcript to generate a grounded course summary.</p>
         )}
         {tab === 'summary' && (loading && (!summary || summary.no_transcript) ? Spinner : summary && !summary.no_transcript && (
           <div className="space-y-4">
@@ -330,6 +330,10 @@ export default function CourseDetailPage() {
                   {ch.points?.map((pt, j) => (
                     <li key={j} className="flex items-start gap-2 text-sm text-foreground-600">
                       <span className="w-1.5 h-1.5 rounded-full bg-accent-400 mt-2 flex-shrink-0"></span><MathText text={pt} />
+                      {ch.refs?.[j]?.sid && <button type="button" className="underline whitespace-nowrap"
+                        onClick={() => navigate(`/course?sid=${encodeURIComponent(ch.refs![j].sid)}`)}>
+                        {ch.refs[j].ts || 'Transcript'}
+                      </button>}
                     </li>
                   ))}
                 </ul>
@@ -488,10 +492,11 @@ export default function CourseDetailPage() {
 
         {/* ===== Mock exam paper ===== */}
         {tab === 'mock' && mock?.no_transcript && !loading && (
-          <NoTranscriptAI kind={t('mock_exam')} onGen={() => void loadTab('mock', { aiOnly: true })} />
+          <p className="text-sm text-foreground-500">Add authorized lecture or course material to generate a practice paper.</p>
         )}
         {tab === 'mock' && (loading && (!mock || mock.no_transcript) ? Spinner : mock && !mock.no_transcript && mock.questions?.length > 0 && (
           <div className="bg-background-50 border border-background-200 rounded-xl p-6 space-y-5">
+            {mock.practice_only && <p className="text-xs text-foreground-500">AI-generated practice paper, not a prediction of the university exam.</p>}
             <div className="flex items-center gap-2 pb-3 border-b border-background-100">
               <i className="ri-file-list-3-line text-accent-600"></i>
               <h3 className="text-sm font-semibold text-foreground-800">{t('name_mock_exam_paper', { name: displayName })}</h3>
@@ -526,11 +531,15 @@ export default function CourseDetailPage() {
                   <div className="flex-1">
                     <div className="text-sm text-foreground-800 leading-relaxed">
                       <span className="text-[11px] text-foreground-400 mr-1.5">[{q.type}]</span>
+                      {q.marks != null && <span className="text-xs text-foreground-500 mr-2">{q.marks} practice marks · {q.difficulty}</span>}
                       <MathText text={splitChoices(q.question)} />
                     </div>
                     <details className="mt-1.5">
                       <summary className="text-xs text-accent-600 cursor-pointer hover:text-accent-700 select-none">{t('show_answer')}</summary>
                       <div className="text-xs text-foreground-600 mt-1 p-2.5 bg-background-100 rounded-lg leading-relaxed"><MathText text={q.answer} /></div>
+                      {q.source && <blockquote className="mt-2 text-xs text-foreground-600">
+                        {q.source.label ?? q.source.source_type} {q.source.ts}: {q.source.quote}
+                      </blockquote>}
                     </details>
                   </div>
                 </div>
