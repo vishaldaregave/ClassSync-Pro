@@ -72,6 +72,7 @@ export default function MeetingPage() {
   const [connected, setConnected] = useState(false);
   const [running, setRunning] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [cloudAuthorized, setCloudAuthorized] = useState(false);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [partial, setPartial] = useState<Turn | null>(null);
   const [error, setError] = useState('');
@@ -141,6 +142,8 @@ export default function MeetingPage() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const micRef = useRef<{ ctx: AudioContext; stream: MediaStream; node: ScriptProcessorNode } | null>(null);
+  const micStopRef = useRef<() => void>(() => {});
+  const transmissionAuthorizedRef = useRef(false);
   const gainNodeRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -173,9 +176,12 @@ export default function MeetingPage() {
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => { setConnected(true); setError(''); };
     ws.onclose = () => {
+      transmissionAuthorizedRef.current = false;
+      micStopRef.current();
       setConnected(false);
       setRunning(false);
       setStarting(false);
+      setCloudAuthorized(false);
       startingRef.current = false;
       if (aliveRef.current) setTimeout(connect, 3000);
     };
@@ -184,8 +190,20 @@ export default function MeetingPage() {
       let m: Record<string, unknown> & { type?: string };
       try { m = JSON.parse(ev.data); } catch { return; }
       switch (m.type) {
-        case 'started': startingRef.current = false; setRunning(true); setStarting(false); break;
-        case 'stopped': startingRef.current = false; setRunning(false); setPartial(null); break;
+        case 'started':
+          transmissionAuthorizedRef.current = true;
+          startingRef.current = false;
+          setRunning(true);
+          setStarting(false);
+          break;
+        case 'stopped':
+          transmissionAuthorizedRef.current = false;
+          micStopRef.current();
+          startingRef.current = false;
+          setRunning(false);
+          setPartial(null);
+          setCloudAuthorized(false);
+          break;
         case 'partial':
           setPartial({
             id: -1,
@@ -227,7 +245,15 @@ export default function MeetingPage() {
             } : l));
           break;
         }
-        case 'error': setError((m.msg as string) || ''); setStarting(false); startingRef.current = false; break;
+        case 'error':
+          transmissionAuthorizedRef.current = false;
+          micStopRef.current();
+          setError((m.msg as string) || '');
+          setStarting(false);
+          setRunning(false);
+          setCloudAuthorized(false);
+          startingRef.current = false;
+          break;
       }
     };
   }, []);
@@ -359,6 +385,7 @@ export default function MeetingPage() {
     gainNodeRef.current = null;
     analyserRef.current = null;
   }, [stopMeter]);
+  micStopRef.current = stopMic;
 
   const runMeter = useCallback(() => {
     const analyser = analyserRef.current;
@@ -410,6 +437,7 @@ export default function MeetingPage() {
     const node = ctx.createScriptProcessor(2048, 1, 1);
     const ratio = ctx.sampleRate / TARGET_SR;
     node.onaudioprocess = (e) => {
+      if (!transmissionAuthorizedRef.current) return;
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const input = e.inputBuffer.getChannelData(0);   // already gain-boosted
@@ -456,12 +484,21 @@ export default function MeetingPage() {
   // Otherwise start a fresh meeting: clear the view and open a new history entry.
   const start = useCallback(async (continueSession = false) => {
     if (startingRef.current || running) return;   // ignore rapid double-clicks
+    if (!isAuthenticated) {
+      setError('Sign in before using the cloud Meeting Translator.');
+      return;
+    }
+    if (!cloudAuthorized) {
+      setError('Authorize sending this meeting audio to Alibaba Gummy before starting.');
+      return;
+    }
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       setError(t('connection_not_ready_yet_please_retry_in_a_mo'));
       return;
     }
     startingRef.current = true;
+    transmissionAuthorizedRef.current = false;
     setError('');
     setStarting(true);
     setPartial(null);
@@ -482,14 +519,14 @@ export default function MeetingPage() {
       return;
     }
     try {
-      wsRef.current?.send(JSON.stringify({ cmd: 'start', langs: selectedLangs }));
+      wsRef.current?.send(JSON.stringify({ cmd: 'start', langs: selectedLangs, cloud_authorized: cloudAuthorized }));
     } catch {
       startingRef.current = false;
       setStarting(false);
       stopMic();
       setError(t('connection_dropped_please_retry'));
     }
-  }, [startMic, stopMic, selectedLangs, running, t]);
+  }, [startMic, stopMic, selectedLangs, running, t, isAuthenticated, cloudAuthorized]);
 
   /* ---------- History persistence ---------- */
   // Save (or update) the current meeting into history: always local; also to the server when logged in.
@@ -577,9 +614,11 @@ export default function MeetingPage() {
   }, [fetchMinutes, t]);
 
   const stop = useCallback(() => {
+    transmissionAuthorizedRef.current = false;
     wsRef.current?.send(JSON.stringify({ cmd: 'stop' }));
     stopMic();
     setRunning(false);
+    setCloudAuthorized(false);
     // Fix this meeting's identity now, so minutes (and any regenerate) attach to the same history entry.
     if (!sessionIdRef.current) { sessionIdRef.current = 'm' + Date.now(); createdRef.current = Date.now(); }
     // Give the last finalized sentence a moment to arrive, then auto-generate the minutes + save.
@@ -833,6 +872,25 @@ export default function MeetingPage() {
 
         {/* Pickup controls: subtitle languages, mic device, gain, live level meter — collapsible */}
         <div className={`flex flex-wrap items-center gap-x-5 gap-y-2 px-4 lg:px-6 pb-2 text-xs text-foreground-500 ${barCollapsed ? 'hidden' : ''}`}>
+          <label className="flex items-start gap-2 max-w-sm">
+            <input
+              type="checkbox"
+              checked={cloudAuthorized}
+              disabled={running || starting || !isAuthenticated}
+              onChange={(e) => {
+                setCloudAuthorized(e.target.checked);
+                if (e.target.checked) setError('');
+                else transmissionAuthorizedRef.current = false;
+              }}
+              className="mt-0.5 accent-accent-500"
+            />
+            <span>
+              Authorize sending meeting audio to Alibaba Gummy for cloud transcription.
+              {!isAuthenticated && <span className="block text-red-600">Sign in is required.</span>}
+              {isAuthenticated && <span className="block">Your account must also allow third-party cloud processing in privacy settings.</span>}
+            </span>
+          </label>
+
           {/* Subtitle language multi-select */}
           <div className="relative">
             <button

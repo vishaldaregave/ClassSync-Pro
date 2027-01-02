@@ -1,13 +1,29 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import RecordingControls from '@/pages/home/components/RecordingControls';
 import AudioPlayer, { type AudioPlayerHandle } from '@/pages/home/components/AudioPlayer';
-import { type CaptionLine } from '@/hooks/useLiveCaption';
+import { type TranscriptionLine } from '@/hooks/useRecords';
 
 type RecordingStatus = 'idle' | 'recording' | 'paused';
 
+function highlightedText(text: string, spans: TranscriptionLine['highlight_spans']) {
+  const chars = Array.from(text);
+  let offset = 0;
+  const fragments = [];
+  for (const span of spans ?? []) {
+    if (span.start < offset || span.end <= span.start || chars.slice(span.start, span.end).join('') !== span.text) continue;
+    fragments.push(chars.slice(offset, span.start).join(''), (
+      <mark key={span.start} title={span.category?.replaceAll('_', ' ')} className="bg-amber-100 text-slate-950 underline">
+        {span.text}
+      </mark>
+    ));
+    offset = span.end;
+  }
+  return [...fragments, chars.slice(offset).join('')];
+}
+
 interface TranscriptionTabProps {
   transcription: string;
-  lines?: CaptionLine[];
+  lines?: TranscriptionLine[];
   sessionTitle: string;
   sessionId?: string;
   isHistory: boolean;
@@ -31,7 +47,7 @@ export default function TranscriptionTab({
   const audioRef = useRef<AudioPlayerHandle>(null);
   const [shotsOnly, setShotsOnly] = useState(false);
 
-  const displayLines: CaptionLine[] = lines && lines.length > 0
+  const displayLines: TranscriptionLine[] = lines && lines.length > 0
     ? lines
     : parseLegacyTranscription(transcription);
 
@@ -130,7 +146,7 @@ export default function TranscriptionTab({
                 const isActive = isHistory && currentTime >= line.start && currentTime < line.end;
                 return (
                   <div
-                    key={line.line_id || idx}
+                    key={line.line_id ?? idx}
                     ref={isActive ? activeLineRef : undefined}
                     className={`flex gap-3 py-1.5 px-2 -mx-2 rounded-lg transition-colors duration-200 text-sm ${
                       isActive ? 'bg-accent-100/70' : ''
@@ -148,7 +164,7 @@ export default function TranscriptionTab({
                       {line.ts}
                     </button>
                     <span className="text-xs font-medium text-foreground-500 flex-shrink-0 pt-0.5 w-[50px]">{line.speaker}</span>
-                    <span className="text-foreground-700 leading-relaxed">{line.text}</span>
+                    <span className="text-foreground-700 leading-relaxed">{highlightedText(line.text, line.highlight_spans)}</span>
                   </div>
                 );
               })}
@@ -161,9 +177,9 @@ export default function TranscriptionTab({
 }
 
 // Fallback: parse legacy plain text transcription into lines
-function parseLegacyTranscription(text: string): CaptionLine[] {
+function parseLegacyTranscription(text: string): TranscriptionLine[] {
   if (!text) return [];
-  const lines: CaptionLine[] = [];
+  const lines: TranscriptionLine[] = [];
   let lineIdx = 0;
   let currentSpeaker = '';
   const segments = text.split('\n').filter(Boolean);

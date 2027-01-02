@@ -9,6 +9,10 @@ def register_routes(app: web.Application, srv) -> None:
     app.router.add_get("/ws_meeting", srv.meeting_ws)
     app.router.add_get("/api/sessions", srv.api_sessions)
     app.router.add_get("/api/transcript/{sid}", srv.api_transcript)
+    app.router.add_post(
+        "/api/transcript/{sid}/translation/{line_id:\\d+}/retry",
+        srv.api_retry_translation,
+    )
     app.router.add_post("/api/transcript/{sid}/edit", srv.api_edit_line)
     app.router.add_get("/api/transcript/{sid}/edits", srv.api_edits)
     app.router.add_post("/api/transcript/{sid}/mark", srv.api_mark_line)

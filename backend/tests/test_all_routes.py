@@ -62,6 +62,7 @@ DESTRUCTIVE_ROUTES = {
 
 def _format_path(path: str) -> str:
     path = path.replace("{id}", "test_id")
+    path = path.replace("{line_id}", "1")
     path = path.replace("{cid}", "test_cid")
     path = path.replace("{sid}", "test_sid")
     path = path.replace("{job_id}", "0" * 32)
@@ -93,6 +94,8 @@ async def _run_route_tests():
         admin_tok, _ = app.accounts.register(
             admin_email, "Admin", "AdminPassw0rd123!", role="admin"
         )
+        from privacy import consent as privacy_consent
+        privacy_consent.record_consent(admin_email, "voiceprint", True)
 
         web_app = app.build()
         client = TestClient(TestServer(web_app))

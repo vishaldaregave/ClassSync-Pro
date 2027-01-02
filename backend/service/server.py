@@ -36,7 +36,7 @@ if sys.stderr is None:
 import time
 import traceback
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import numpy as np
 from aiohttp import web, WSMsgType, WSCloseCode
@@ -50,6 +50,7 @@ load_environment()
 import audio as audio_mod
 from vad import Segmenter
 from asr import ASRWorker
+from asr.languages import DEFAULT_ASR_LANGUAGE, FOLLOW_TRANSLATION_SOURCE, resolve_asr_language
 from speaker import SpeakerID, VOICEPRINT_THRESHOLD
 from highlight import Highlighter, rematch_spans
 import greek
@@ -62,7 +63,12 @@ except Exception:                             # absent on Linux servers, so disa
 # so the try above can't disable it. Always disable on non-Windows, or enabling "write to Word" crashes the thread and hangs startup.
 if sys.platform != "win32":
     WordWriter = None
-from summarize import DeepSeek
+from summarize import DeepSeek, summary_language
+from translation.languages import (
+    MIXED_SOURCE,
+    TranslationLanguageError,
+    validate_translation_pair,
+)
 from library import Library
 from accounts import Accounts
 import recordings_db
@@ -72,6 +78,60 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ADDIN_DIR = os.path.normpath(os.path.join(HERE, "..", "addin"))
 WEBAPP_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "frontend", "out"))
 TOKEN_FILE = os.path.join(HERE, "token.txt")
+_TRANSLATION_LOCKS_GUARD = threading.Lock()
+_TRANSLATION_LOCKS = {}
+
+
+def _translation_store_lock(directory):
+    key = os.path.normcase(os.path.abspath(directory))
+    with _TRANSLATION_LOCKS_GUARD:
+        return _TRANSLATION_LOCKS.setdefault(key, threading.Lock())
+
+
+def _atomic_json_write(path, data):
+    temporary_path = path + ".part"
+    with open(temporary_path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False)
+    os.replace(temporary_path, path)
+
+
+def _persist_translation_to_dir(directory, line_id, translated):
+    with _translation_store_lock(directory):
+        path = os.path.join(directory, "translations.json")
+        translations = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                translations = json.load(handle)
+        if translations.get(str(line_id)) == translated:
+            return False
+        translations[str(line_id)] = translated
+        _atomic_json_write(path, translations)
+
+        status_path = os.path.join(directory, "translation_status.json")
+        if os.path.exists(status_path):
+            with open(status_path, encoding="utf-8") as handle:
+                statuses = json.load(handle)
+            statuses.pop(str(line_id), None)
+            _atomic_json_write(status_path, statuses)
+        return True
+
+
+def _persist_translation_status_to_dir(directory, line_id, status, error="", lock=None):
+    store_lock = lock or _translation_store_lock(directory)
+    path = os.path.join(directory, "translation_status.json")
+    with store_lock:
+        states = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                states = json.load(handle)
+        if status == "ready":
+            states.pop(str(line_id), None)
+        else:
+            state = {"status": status}
+            if error:
+                state["error"] = error
+            states[str(line_id)] = state
+        _atomic_json_write(path, states)
 
 
 def load_config():
@@ -80,6 +140,96 @@ def load_config():
         p = os.path.join(HERE, "config.example.json")
     with open(p, encoding="utf-8") as f:
         return apply_environment(json.load(f))
+
+
+def resolve_automatic_backend(cfg, cloud_authorized, account_consent):
+    asr_cfg = cfg["asr"]
+    asr_cfg["_deepgram_authorized"] = False
+    if not cloud_authorized:
+        return "whisper", False, (
+            "Automatic mode is offline because cloud processing was not authorized for this recording."
+        )
+    if not account_consent:
+        return "whisper", False, (
+            "Automatic mode is offline because external cloud-processing consent is missing."
+        )
+    asr_cfg["_deepgram_authorized"] = True
+    from asr.providers.deepgram import DeepgramProvider
+    unavailable = DeepgramProvider(cfg).unavailable()
+    if unavailable:
+        asr_cfg["_deepgram_authorized"] = False
+        return "whisper", False, f"Automatic mode is offline: {unavailable}"
+    return "deepgram", True, ""
+
+
+def _parse_hotwords(value):
+    """Keep comma/newline-delimited phrases intact while accepting legacy space lists."""
+    if isinstance(value, str):
+        parts = (re.split(r"[,;\r\n]+", value) if re.search(r"[,;\r\n]", value)
+                 else value.split())
+    elif isinstance(value, (list, tuple)):
+        parts = value
+    else:
+        return []
+    result, seen = [], set()
+    for item in parts:
+        term = " ".join(str(item).split())
+        if term and term.casefold() not in seen:
+            seen.add(term.casefold())
+            result.append(term)
+    return result
+
+
+def _bounded_hotwords(*sources, max_terms=32, max_chars=768):
+    """Merge recognition hints in priority order within Whisper's prompt budget."""
+    terms, seen = [], set()
+    used_chars = 0
+    for source in sources:
+        for term in _parse_hotwords(source):
+            key = term.casefold()
+            if key in seen or len(term) > 60 or len(terms) >= max_terms:
+                continue
+            added_chars = len(term) + (2 if terms else 0)
+            if used_chars + added_chars > max_chars:
+                continue
+            terms.append(term)
+            seen.add(key)
+            used_chars += added_chars
+    return ", ".join(terms)
+
+
+_CAPTION_ABBREVIATIONS = re.compile(
+    r"(?i)\b(?:e\.g|i\.e|etc|vs|dr|mr|mrs|ms|prof|no|fig|eq|approx)$"
+)
+
+
+def _caption_sentence_boundaries(text):
+    """Yield punctuation boundaries without splitting decimals or common abbreviations."""
+    for match in re.finditer(r"[。！？!?]+|\.", text or ""):
+        token = match.group()
+        if token == ".":
+            before = text[:match.start()]
+            after = text[match.end():]
+            if (before[-1:].isdigit() and after[:1].isdigit()) or (
+                    after and not after[0].isspace()):
+                continue
+            if _CAPTION_ABBREVIATIONS.search(before.rstrip()):
+                continue
+        yield match.end()
+
+
+def split_caption_sentences(text):
+    text = text or ""
+    sentences, start = [], 0
+    for end in _caption_sentence_boundaries(text):
+        sentence = text[start:end].strip()
+        if sentence:
+            sentences.append(sentence)
+        start = end
+    tail = text[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
 
 
 # ---------- Personalization feedback: keep accumulating user-corrected terms into records/learned_terms.json ----------
@@ -169,15 +319,31 @@ def ts(sec):
 
 
 def configure_whisper_language(asr_config, request):
-    recognition = request.get("recognition_language")
-    if recognition in ("en", "hi", "mr", "classroom"):
-        asr_config["language"] = recognition
-        return
-    legacy_source = request.get("translate_from")
-    if legacy_source == "hi-Latn":
-        asr_config["language"] = "classroom"
-    elif legacy_source in ("zh", "en", "fr", "de", "it", "ja", "ko", "es", "ru", "hi", "mr"):
-        asr_config["language"] = legacy_source
+    translation_source = request.get("translate_from")
+    if translation_source == "auto":
+        translation_source = MIXED_SOURCE
+    asr_config["language"] = resolve_asr_language(
+        request.get("recognition_language", FOLLOW_TRANSLATION_SOURCE),
+        translation_source,
+        asr_config.get("language", DEFAULT_ASR_LANGUAGE),
+    )
+    return asr_config["language"]
+
+
+def resolve_translation_pair(request):
+    if "translate_from" in request or "translate_to" in request:
+        source = request.get("translate_from", "en")
+        target = request.get("translate_to", "en")
+    else:
+        legacy = request.get("translate_mode") or (
+            "en2zh" if request.get("translate_en") else "off"
+        )
+        source, target = {
+            "off": ("en", "en"),
+            "en2zh": ("en", "zh"),
+            "zh2en": ("zh", "en"),
+        }.get(legacy, ("en", "en"))
+    return validate_translation_pair(source, target)
 
 
 class Session:
@@ -205,13 +371,23 @@ class Session:
         self.ai_correct = False    # DeepSeek real-time correction (fixes homophone typos), toggled from the frontend
         self.corrector = None
         self.correct_pool = None
-        # English subtitles: when English is recognized (or in an English class), asynchronously translate to target language and attach under the line
+        # Final captions are translated locally after recognition; the original is always emitted first.
         self.translate_from = 'en'   # live translation source language; off when from == to
         self.translate_to = 'en'     # live translation target language
         self.gummy = False   # Gummy backend recognizes + translates in one pass (translation comes inline, not via DeepSeek)
         self.translate_wu = False   # Regional dialect backend: auto-translate each line to standard subtitles
         self.translator = None
+        self.wu_translator = None
         self.translate_pool = None
+        self.translation_requested = False
+        self._translation_closed = threading.Event()
+        self._translation_future_lock = threading.Lock()
+        self._translation_futures = set()
+        self._translation_future_ids = {}
+        self._translation_scheduled = set()
+        self._translation_capacity = threading.BoundedSemaphore(16)
+        self._translation_timeout_s = 20
+        self._translation_drain_timeout_s = 8
         # DeepSeek smart segmentation: merge VAD fragments into complete sentences by meaning (toggled from the frontend, whole-sentence mode only)
         self.smart_seg = False
         self.segmenter_ds = None
@@ -233,9 +409,42 @@ class Session:
         self._last_partial_t = 0.0
         self._last_partial_samples = 0
         self._emit_lock = threading.Lock()   # serialize emission (worker thread vs stop thread)
-        self._trans_lock = threading.Lock()  # serialize read-modify-write of translations.json (concurrent translation pool)
 
         self.tfix = None      # built in start(): course hotwords are merged into cfg after __init__
+        self.asr_mode = cfg["asr"].get("mode", "offline")
+        self.automatic_fallback = cfg["asr"].get("automatic_fallback") is True
+        self.active_provider = cfg["asr"].get("backend", "whisper")
+        self.fallback_status = ("standby" if self.automatic_fallback
+                                else "offline" if self.asr_mode == "auto" else "not_applicable")
+        self.fallback_notice = cfg["asr"].get("auto_local_reason", "")
+        self.provider_error = ""
+        self._fallback_ready = threading.Event()
+        self._fallback_load_error = ""
+        self._fallback_notice_sent = False
+        self._recovery_attempted = False
+        self._recovery_ready_sasr = None
+        self._recovery_lock = threading.Lock()
+        self._shutdown = threading.Event()
+        self._caption_metrics_lock = threading.Lock()
+        self._caption_metrics = {
+            "normalization_inputs": 0,
+            "normalized_captions": 0,
+            "normalization_drops": {},
+            "persistence_attempts": 0,
+            "persisted_captions": 0,
+            "persistence_failures": 0,
+            "client_delivery_attempts": 0,
+            "client_delivered_captions": 0,
+            "client_delivery_drops": {},
+        }
+        self._last_stream_diagnostics = {
+            "provider": {}, "stream": {},
+            "recovery_audio": {
+                "buffered_samples": 0,
+                "overflow_dropped_samples": 0,
+                "frame_alignment_overlap_samples": 0,
+            },
+        }
 
         # two mutually exclusive paths: streaming (the model segments as it listens) or VAD segmentation + whole-sentence recognition
         self.streaming = (not cfg["asr"].get("force_offline")) and (
@@ -249,7 +458,11 @@ class Session:
         self._utt_recs = []        # [(line_start_sec, voiceprint)] per utterance, for post-hoc global re-clustering at stop
         self.hl = Highlighter(cfg)
         self.for_date = None       # timetable lesson date this recording belongs to (set on start when known)
-        self.asr = ASRWorker(cfg, self._on_text, self._on_status)
+        worker_cfg = cfg
+        if self.automatic_fallback:
+            worker_cfg = dict(cfg)
+            worker_cfg["asr"] = {**cfg["asr"], "backend": "whisper"}
+        self.asr = ASRWorker(worker_cfg, self._on_text, self._on_status)
         records_root = os.path.normpath(os.path.join(HERE, cfg["server"]["records_dir"]))
         # resume recording: append to an existing session (audio/transcript continue, line numbers and timestamps stay continuous)
         self.t_offset = 0.0
@@ -274,6 +487,7 @@ class Session:
                 self.t_offset = self._audio_duration(d) or last_end
         self.rec = Recorder(records_root, title=title,
                             save_wav=cfg["server"]["save_wav"], existing_dir=existing_dir)
+        self._trans_lock = _translation_store_lock(self.rec.dir)
         self.cap = None
         self.names = {}            # {speaker_id: custom name}
         self.running = False
@@ -287,6 +501,7 @@ class Session:
         self.last_line_id = None   # id of the most recently emitted line; manual "mark key" tags it (the line just spoken)
         self.paused = False
         self.dev_info = {}
+        self.client_audio_format = {}
 
     # ---------- resume helpers ----------
     @staticmethod
@@ -350,8 +565,10 @@ class Session:
         into self.cfg after the session is constructed, so building earlier silently left them out."""
         cfg = self.cfg
         a = cfg["asr"]
-        hw = a.get("hotwords")
-        hotwords = hw.split() if isinstance(hw, str) else list(hw or [])
+        course_hotwords = _parse_hotwords(a.get("_course_hotwords"))
+        hotwords = _parse_hotwords(a.get("hotwords"))
+        configured_terms = _parse_hotwords(a.get("terms"))
+        material_terms = _parse_hotwords(a.get("_material_keyterms"))
         # personalization feedback: terms this account learned from past one-click corrections (per-account,
         # so one user's corrections never leak into everyone else's recognition)
         learned = load_learned_terms(cfg, self.user_key)
@@ -370,13 +587,13 @@ class Session:
 
         # homophone term correction: locally fix homophone errors (a correct term transcribed as a same-sounding
         # wrong one) using the term list. Effective on any backend (SenseVoice/Paraformer/whisper).
-        self.hl.set_terms(subject + list(a.get("terms") or []))
+        self.hl.set_terms(subject + configured_terms + course_hotwords + hotwords + learned + material_terms)
         self.tfix = None
         try:
             from term_fix import TermFixer
             # subject terms: only the subset safe for local replacement (see subject_terms.local_terms);
-            # the rest still bias the cloud recognizer below
-            terms = list(a.get("terms") or []) + hotwords + learned + subject_local
+            # uploaded materials bias recognition and highlighting but never trigger automatic replacement.
+            terms = configured_terms + course_hotwords + hotwords + learned + subject_local
             if terms:
                 # accent mode: zh/z, n/l, f/h, front/back nasals count as one sound for 3+ character terms
                 self.tfix = TermFixer(terms, fuzzy=bool(a.get("accent_fuzzy", True)), include_builtin=False)
@@ -386,8 +603,11 @@ class Session:
         # the same words, plus the spoken Greek letter names, also go to the cloud recognizer as a hotword
         # vocabulary (cloud_hotwords.py) -- that biases recognition itself, which matters most under an accent
         a.pop("_cloud_hotwords", None)
-        words = hotwords + subject + list(a.get("terms") or []) + learned
-        a["_deepgram_keyterms"] = subject + hotwords + list(a.get("terms") or []) + learned
+        words = course_hotwords + configured_terms + material_terms + hotwords + learned + subject
+        a["_deepgram_keyterms"] = words
+        a["_whisper_hotwords"] = _bounded_hotwords(
+            course_hotwords, material_terms, configured_terms, hotwords, learned, subject_local,
+        )
         if a.get("greek_symbols", True):
             words += greek.spoken_names()
         if a.get("cloud_hotwords", True) and words:
@@ -425,14 +645,30 @@ class Session:
         except Exception:
             pass
         _ds_shared = DeepSeek(self.cfg)
-        wants_llm = self.ai_correct or self.smart_seg or self.translate_wu or self.translate_from != self.translate_to
+        self.translation_requested = (
+            self.translate_from != self.translate_to and not self.translate_wu
+        )
+        wants_llm = self.ai_correct or self.smart_seg or self.translate_wu
         _ds_alive = wants_llm and _ds_shared.is_reachable()
         if self.ai_correct and _ds_alive:
             self.corrector = _ds_shared
             self.correct_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="aicorrect")
-        if (self.translate_from != self.translate_to or self.translate_wu) and _ds_alive:
-            self.translator = _ds_shared
-            self.translate_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="translate")
+        if self.translate_wu and _ds_alive:
+            self.wu_translator = _ds_shared
+            self.translate_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="translate")
+        elif self.translation_requested:
+            from translation import TranslationAdapter
+            translation_cfg = self.cfg.get("translation") or {}
+            self._translation_timeout_s = max(1, min(120, int(translation_cfg.get("timeout_s", 20))))
+            self._translation_drain_timeout_s = max(
+                1.0, min(15.0, float(translation_cfg.get("drain_timeout_s", 8)))
+            )
+            adapter = TranslationAdapter(self.cfg)
+            if adapter.local_ready:
+                self.translator = adapter
+                self.translate_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="translate")
+            else:
+                self._on_status(adapter.llm.unavailable_reason or "Subtitle translation requires local Ollama.")
         # smart segmentation runs only in whole-sentence (VAD) mode; streaming already segments itself. Without DeepSeek reachable, it falls back to one line per fragment immediately.
         if self.smart_seg and not self.streaming and _ds_alive:
             self.segmenter_ds = _ds_shared
@@ -444,9 +680,12 @@ class Session:
                 self.cfg,
                 on_partial=lambda t: self.emit({"type": "partial", "text": t}),
                 provider_name=backend_choice,
-                language=self.cfg["asr"].get("language", self.translate_from or "classroom"),
+                language=self.cfg["asr"].get("language", self.translate_from or "mixed"),
             )
             load_s = self.sasr.load_s
+            if self.automatic_fallback:
+                threading.Thread(target=self._load_local_fallback, daemon=True,
+                                 name="asr-fallback-load").start()
         else:
             load_s = self.asr.load()
             self.asr.start()
@@ -492,6 +731,11 @@ class Session:
                 self.dev_info = self.cap.start()
             else:
                 raise
+        self.dev_info.update({
+            "output_sample_rate_hz": audio_mod.TARGET_SR,
+            "output_channels": 1,
+            **self.client_audio_format,
+        })
         self.running = True
         # resume: shift t0 back by t_offset so elapsed/total duration stay continuous and blackboard shots align by second (don't overwrite with a bare time.time())
         self.t0 = time.time() - self.t_offset
@@ -500,13 +744,174 @@ class Session:
         return {"model_load_s": round(load_s, 1), **self.dev_info,
                 "speaker_error": self.spk.err, "word": word_info}
 
+    def _load_local_fallback(self):
+        try:
+            self.asr.cfg = {**self.cfg["asr"], "backend": "whisper"}
+            self.asr.load()
+            if not self._shutdown.is_set():
+                self.asr.start()
+        except Exception as exc:
+            self._fallback_load_error = f"Local Faster Whisper fallback failed to load ({type(exc).__name__})."
+        finally:
+            self._fallback_ready.set()
+
+    def _maybe_auto_fallback(self):
+        if (not self.automatic_fallback or not self.streaming or not self.sasr
+                or self._shutdown.is_set()):
+            return False
+        provider = self.sasr.provider
+        if getattr(provider, "name", "") != "deepgram":
+            return False
+        cloud_status = provider.status(self.sasr.session_id)
+        if not cloud_status["error"] and cloud_status["state"] not in ("failed", "closed"):
+            return False
+        reason = cloud_status["error"] or "Deepgram disconnected unexpectedly."
+        if not self._fallback_ready.is_set():
+            self.fallback_status = "loading"
+            if not self._fallback_notice_sent:
+                self.fallback_notice = f"Deepgram unavailable ({reason}); loading local Faster Whisper."
+                self._on_status(self.fallback_notice)
+                self._fallback_notice_sent = True
+            return False
+        if self._fallback_load_error or not self.asr.ready or not self.asr.running:
+            self.fallback_status = "failed"
+            self.provider_error = self._fallback_load_error or "Local Faster Whisper fallback is not ready."
+            if self.fallback_notice != self.provider_error:
+                self.fallback_notice = self.provider_error
+                self._on_status(self.provider_error)
+            self._fallback_notice_sent = True
+            return False
+
+        stream = self.sasr
+        pending_final = stream.drain_pending_finals()
+        if pending_final is not None:
+            self._dispatch(pending_final)
+        self._last_stream_diagnostics = stream.diagnostics_snapshot()
+        frames, start_sample, dropped_seconds = stream.take_recovery_frames()
+        provider.close(self.sasr.session_id)
+        self.streaming = False
+        self.active_provider = "whisper"
+        self.fallback_status = "local-fallback"
+        self.provider_error = ""
+        self.seg = Segmenter(self.cfg)
+        self.seg.pos = start_sample
+        self.seg.last_end = start_sample
+        self.sasr = None
+        self._invalidate_preview()
+        if dropped_seconds > 0:
+            self.fallback_notice = (
+                f"Switched to local Faster Whisper; the recovery buffer overflowed by about "
+                f"{dropped_seconds:.1f}s, so that audio may be missing."
+            )
+        else:
+            self.fallback_notice = (
+                "Switched to local Faster Whisper after a Deepgram interruption. "
+                "The session will stay local to avoid provider switching."
+            )
+        self._on_status(self.fallback_notice)
+        for frame in frames:
+            utterance = self.seg.push(frame)
+            if utterance is not None:
+                self._dispatch(utterance)
+        self._start_deepgram_recovery_probe()
+        return True
+
+    def _start_deepgram_recovery_probe(self):
+        if self._recovery_attempted or self._shutdown.is_set():
+            return
+        self._recovery_attempted = True
+        threading.Thread(target=self._probe_deepgram_recovery, daemon=True,
+                         name="asr-recovery-probe").start()
+
+    def _probe_deepgram_recovery(self):
+        from stream_asr import ProviderStreamingASR
+        probe = None
+        try:
+            self.fallback_status = "recovering"
+            self.fallback_notice = "Local transcription is active; checking whether Deepgram has recovered."
+            self._on_status(self.fallback_notice)
+            for _ in range(15):
+                if self._shutdown.wait(1):
+                    return
+            probe = ProviderStreamingASR(
+                self.cfg, provider_name="deepgram",
+                language=self.cfg["asr"].get("language", "mixed"))
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not self._shutdown.is_set():
+                state = probe.provider.status(probe.session_id)
+                if state["state"] == "connected":
+                    if self._shutdown.is_set():
+                        break
+                    with self._recovery_lock:
+                        if self._shutdown.is_set():
+                            break
+                        self._recovery_ready_sasr = probe
+                    probe = None
+                    self.fallback_status = "recovery-ready"
+                    self.fallback_notice = (
+                        "Deepgram is available again; switching back at the next transcription boundary."
+                    )
+                    self._on_status(self.fallback_notice)
+                    return
+                if state["state"] in ("failed", "closed"):
+                    return
+                self._shutdown.wait(0.1)
+        except Exception as exc:
+            self.provider_error = f"Deepgram recovery check failed ({type(exc).__name__})."
+        finally:
+            if probe is not None:
+                probe.provider.close(probe.session_id)
+            if self.fallback_status == "recovering":
+                self.fallback_status = "local-fallback"
+
+    def _resume_deepgram_at_boundary(self):
+        probe = self._recovery_ready_sasr
+        if probe is None or self.streaming or self.seg is None:
+            return False
+        if self.asr.busy or self.asr.backlog:
+            return False
+        state = probe.provider.status(probe.session_id)
+        if state["state"] != "connected" or state["error"]:
+            probe.provider.close(probe.session_id)
+            self._recovery_ready_sasr = None
+            self.fallback_status = "local-fallback"
+            self.fallback_notice = "Deepgram recovery did not remain healthy; continuing offline."
+            self._on_status(self.fallback_notice)
+            return False
+        probe.samples = self.seg.pos
+        probe.provider_time_offset = probe.samples / 16000
+        probe.buf_start_sample = probe.samples
+        probe.seg_start = self.seg.last_end / 16000
+        self.sasr = probe
+        self._recovery_ready_sasr = None
+        self.streaming = True
+        self.active_provider = "deepgram"
+        self.fallback_status = "recovered"
+        self.fallback_notice = "Deepgram recovered; transcription resumed at a safe boundary."
+        self.provider_error = ""
+        self._on_status(self.fallback_notice)
+        return True
+
     def stop(self):
+        self._shutdown.set()
         self.running = False
         self._seg_stopping = True    # in-flight segmentation workers stop emitting from now on, so shutdown isn't held up by them
         if self.cap:
-            self.cap.stop()
+            preserve_cloud_tail = (
+                isinstance(self.cap, audio_mod.BrowserCapture)
+                and self.streaming and self.sasr is not None
+                and getattr(self.sasr.provider, "name", "") == "deepgram"
+            )
+            if isinstance(self.cap, audio_mod.BrowserCapture):
+                self.cap.stop(pad_tail=not preserve_cloud_tail)
+            else:
+                self.cap.stop()
         if self._pump_thread is not None and self._pump_thread.is_alive():
             self._pump_thread.join(timeout=2.0)
+        with self._recovery_lock:
+            if self._recovery_ready_sasr is not None:
+                self._recovery_ready_sasr.provider.close(self._recovery_ready_sasr.session_id)
+                self._recovery_ready_sasr = None
         # Drain any frames already queued by capture before flushing VAD
         if self.cap and not self.paused:
             while True:
@@ -532,16 +937,19 @@ class Session:
             self.sepworker.stop()
         # Drain queued ASR utterances and wait for the ASR thread BEFORE shutting down pools or writing meta.json
         self.asr.stop(wait=True, timeout=25.0)
-        self._stopping = True
         # smart segmentation: don't wait on in-flight DeepSeek calls (or stop would hang for a dozen seconds); _seg_stopping is already set,
         # so when that worker returns it won't emit either. Just flush the not-yet-formed fragments in the buffer one by one, don't lose the last half-sentence.
         if self.seg_pool is not None:
             self.seg_pool.shutdown(wait=False)
         self._seg_flush_all()
+        self._stopping = True
         if self.correct_pool is not None:
             self.correct_pool.shutdown(wait=False)   # drop unfinished corrections; don't hold up stopping
         if self.translate_pool is not None:
-            self.translate_pool.shutdown(wait=False)  # drop unfinished translations
+            if self.translate_wu:
+                self.translate_pool.shutdown(wait=False)
+            else:
+                self._drain_translation_pool()
         if self.word is not None:
             self.word.close()
         meta = {
@@ -554,7 +962,9 @@ class Session:
             "duration_s": round(time.time() - self.t0, 1),
             "lines": self.line_id,   # after resuming, this is the cumulative total line count
             "device": self.dev_info,
-            "backend": self.cfg["asr"].get("backend", "whisper"),
+            "backend": self.active_provider,
+            "asr_mode": self.asr_mode,
+            "fallback_status": self.fallback_status,
             "streaming": self.streaming,
             "model": self.cfg["asr"]["model"],
             "rtf": round((self.sasr.rtf if self.streaming else self.asr.rtf), 2),
@@ -667,17 +1077,27 @@ class Session:
             if self.paused:
                 continue
             self.rec.write_audio(frame)
+            if (not self.streaming and getattr(self, "_recovery_ready_sasr", None) is not None
+                    and not self.seg.speaking):
+                self._resume_deepgram_at_boundary()
             was_speaking = not self.streaming and self.seg.speaking
             try:
                 utt = (self.sasr or self.seg).push(frame)
             except Exception as e:
-                self._on_status(f"{'Streaming ASR' if self.streaming else 'VAD'} error: {e}")
+                if getattr(self, "automatic_fallback", False):
+                    self.provider_error = f"Deepgram streaming failed ({type(e).__name__})."
+                    self._maybe_auto_fallback()
+                else:
+                    self._on_status(f"{'Streaming ASR' if self.streaming else 'VAD'} error: {e}")
                 continue
             if utt is not None:
                 self._dispatch(utt)
-            elif was_speaking and not self.seg.speaking:
+            if getattr(self, "automatic_fallback", False):
+                self._maybe_auto_fallback()
+            if utt is None and was_speaking and self.seg is not None and not self.seg.speaking:
                 self._invalidate_preview()
-            elif not self.streaming and self.sepworker is None and self.seg is not None and self.seg.speaking:
+            elif (utt is None and not self.streaming and self.sepworker is None
+                  and self.seg is not None and self.seg.speaking):
                 if self._partial_busy or self.segmenter_ds:
                     continue
                 now = time.monotonic()
@@ -781,6 +1201,7 @@ class Session:
 
     # ---------- recognition result -> Word ----------
     def _on_text(self, utt, meta, text, proc_s, translation=""):
+        self._caption_count("normalization_inputs")
         post_started = time.perf_counter()
         # first apply homophone term correction (mapping/range/derivative...), then this course's fixed corrections.
         # both paths (the whole-sentence ASRWorker callback and the direct streaming call) go through here, so one place covers all.
@@ -800,7 +1221,9 @@ class Session:
             text, _ = greek.normalize(text)
         text = (text or "").strip()
         if not text:
+            self._caption_drop("normalization_drops", "empty_after_normalization")
             return
+        self._caption_count("normalized_captions")
         sid = meta["speaker_id"]
         conf = round(meta.get("speaker_conf", 0), 3)
         provenance = {"raw_segment_text": raw_text, "term_changes": term_changes,
@@ -830,10 +1253,8 @@ class Session:
     def _emit_line(self, text, start, end, sid, gap, conf, proc_s=0.0, translation="", provenance=None):
         """Write a line (possibly merged from multiple fragments) to disk and push it to the frontend. line_id/paragraph state are maintained here.
         Serialized with a lock: the smart-segmentation worker thread and the stop wrap-up thread may call it concurrently.
-        If a paragraph contains multiple sentences (already carrying sentence-ending punctuation), split it line by line at each sentence end -- the content is unchanged.
-        (Split only on full-width sentence-ending marks and half-width !?, not on the half-width period ., to avoid breaking things like 3.14.)"""
-        sents = [s.strip() for s in re.findall(r"[^。！？!?]*[。！？!?]|[^。！？!?]+", text or "")]
-        sents = [s for s in sents if s]
+        If a paragraph contains multiple sentences, split it at sentence-ending punctuation without breaking decimals or common abbreviations."""
+        sents = split_caption_sentences(text)
         with self._emit_lock:
             if len(sents) <= 1:
                 self._emit_line_locked(text, start, end, sid, gap, conf, proc_s, translation, provenance)
@@ -882,7 +1303,7 @@ class Session:
             "ts": ts(start + off),
             "gap": round(gap, 2),
             "speaker_id": sid,
-            "speaker": self.name_of(sid),
+            "speaker": self.caption_speaker_name(sid, conf),
             "speaker_conf": conf,
             "text": text,
             "kind": kind,
@@ -892,18 +1313,24 @@ class Session:
             "new_para": bool(new_para),
             "proc_s": round(proc_s, 2),
         }
+        if getattr(self, "translation_requested", False):
+            rec["translation_status"] = "pending"
         self.last_speaker = sid
         self.last_line_id = self.line_id
         if provenance:
             rec.update(provenance)
             if "timing_ms" in provenance:
                 rec["timing_ms"] = {**provenance["timing_ms"], "highlight": round(highlight_elapsed * 1000, 1)}
+        self._caption_count("persistence_attempts")
         try:
             self.rec.write(rec)
+            self._caption_count("persisted_captions")
         except Exception as e:
+            self._caption_count("persistence_failures")
             self._on_status(f"Failed to write record: {e}")
         if self.word is not None and not (self.only_key and not kind):
             self.word.push(rec)
+        self._caption_count("client_delivery_attempts")
         self.emit({"type": "line", **self._public_caption(rec)})
         # AI real-time correction: emit the original instantly, then asynchronously let DeepSeek fix homophone typos and push line_update when done
         if not self._stopping and self.ai_correct and self.correct_pool and self.corrector and self.corrector.ready:
@@ -911,24 +1338,19 @@ class Session:
                 self.correct_pool.submit(self._ai_correct, rec["id"], rec["ts"], text, rec["highlight_spans"])
             except RuntimeError:
                 pass
-        # Translation subtitle line, attached below the original. The Gummy backend already produced the
-        # translation in the same pass, so just attach it (no DeepSeek call). Otherwise: Wu backend translates
-        # to target language; else translate from translate_from into translate_to (skipped when equal).
-        # Show any translation the ASR backend (Gummy) produced instantly, as a real-time stopgap -- but ALWAYS
-        # hand the final translation to DeepSeek for accuracy; its result then replaces the rough one. The
-        # original line above is emitted immediately, so the source text stays real-time regardless.
+        # Original caption delivery is independent of translation availability and latency.
         if translation:
-            self._save_translation(rec["id"], translation)
-        if not self._stopping:
             try:
-                if self.translate_wu:
-                    if self.translate_pool and text.strip():
-                        self.translate_pool.submit(self._translate_line, rec["id"], text, 'wu', 'zh')
-                elif self.translate_from != self.translate_to:
-                    if self.translate_pool and self._should_translate_lang(text, self.translate_from):
-                        self.translate_pool.submit(self._translate_line, rec["id"], text, self.translate_from, self.translate_to)
-            except RuntimeError:
-                pass
+                self._save_translation(rec["id"], translation)
+            except (OSError, ValueError, TypeError) as exc:
+                traceback.print_exc()
+                self._set_translation_status(rec["id"], "failed", f"Could not persist translation: {exc}")
+        if not self._stopping and self.translate_wu and self.translate_pool and self.wu_translator:
+            self._schedule_translation(rec["id"], text, "wu", "zh")
+        elif not self._stopping and getattr(self, "translation_requested", False):
+            self._schedule_translation(
+                rec["id"], text, self.translate_from, self.translate_to
+            )
 
     # ---------- DeepSeek smart segmentation ----------
     @staticmethod
@@ -968,9 +1390,11 @@ class Session:
                 return
             n = len(self._seg_frags)
             chars = sum(len(f["text"]) for f in self._seg_frags)
+            buf_text = "".join(f["text"] for f in self._seg_frags)
             # once sentence-ending punctuation appears in the buffer -> emit immediately (_emit_line splits on punctuation), no more waiting for DeepSeek;
             # only hand off to smart segmentation while there's no sentence-ending punctuation yet (a half-sentence). The character/count safety valves still backstop.
-            buf_has_end = bool(re.search(r"(?:[。！？!?]|(?<!\d)\.(?:\s|$))", "".join(f["text"] for f in self._seg_frags)))
+            buf_has_end = any(end == len(buf_text.rstrip()) for end in _caption_sentence_boundaries(buf_text)) \
+                or len(split_caption_sentences(buf_text)) > 1
             if buf_has_end or n >= self.SEG_FORCE_FRAGS or chars >= self.SEG_FORCE_CHARS:
                 frags = self._seg_frags
                 self._seg_frags = []
@@ -1110,44 +1534,139 @@ class Session:
     def _translations_path(self):
         return os.path.join(self.rec.dir, "translations.json")
 
-    def _translate_line(self, line_id, text, from_lang='en', to_lang='zh'):
-        # one retry: a transient cloud hiccup would otherwise leave a line silently untranslated
-        out = ""
-        for attempt in range(2):
-            try:
-                if from_lang == 'wu':
-                    out = self.translator.translate_wu_to_mandarin(text, topic=self._correction_topic())
+    def _translation_status_path(self):
+        return os.path.join(self.rec.dir, "translation_status.json")
+
+    def _set_translation_status(self, line_id, status, error=""):
+        persistence_error = ""
+        try:
+            _persist_translation_status_to_dir(
+                self.rec.dir, line_id, status, error, lock=self._trans_lock
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            persistence_error = f"Could not persist translation status: {exc}"
+            print(f"[translate] line {line_id}: {persistence_error}", flush=True)
+        message = {"type": "line_translation_status", "id": line_id,
+                   "status": "failed" if persistence_error else status}
+        if error or persistence_error:
+            message["error"] = persistence_error or error
+        self.emit(message)
+
+    def _schedule_translation(self, line_id, text, from_lang, to_lang):
+        if not text or not text.strip():
+            return
+        with self._translation_future_lock:
+            if line_id in self._translation_scheduled:
+                return
+            self._translation_scheduled.add(line_id)
+        if self.translate_pool is None or (
+            from_lang != "wu" and self.translator is None
+        ) or (from_lang == "wu" and self.wu_translator is None):
+            self._translation_scheduled.discard(line_id)
+            self._set_translation_status(line_id, "unavailable",
+                                         "Local translation model is unavailable.")
+            return
+        if not self._translation_capacity.acquire(blocking=False):
+            self._translation_scheduled.discard(line_id)
+            self._set_translation_status(line_id, "failed",
+                                         "Translation queue is full; retry this caption later.")
+            return
+        self._set_translation_status(line_id, "pending")
+        try:
+            future = self.translate_pool.submit(
+                self._translate_line, line_id, text, from_lang, to_lang
+            )
+        except RuntimeError as exc:
+            self._translation_capacity.release()
+            self._translation_scheduled.discard(line_id)
+            self._set_translation_status(line_id, "failed",
+                                         f"Translation queue is closed: {exc}")
+            return
+        with self._translation_future_lock:
+            self._translation_futures.add(future)
+            self._translation_future_ids[future] = line_id
+
+        def finished(done):
+            with self._translation_future_lock:
+                self._translation_futures.discard(done)
+                self._translation_future_ids.pop(done, None)
+            self._translation_capacity.release()
+
+        future.add_done_callback(finished)
+
+    def _translate_line(self, line_id, text, from_lang="en", to_lang="hi"):
+        try:
+            if from_lang == "wu":
+                out = self.wu_translator.translate_wu_to_mandarin(
+                    text, topic=self._correction_topic()
+                )
+            else:
+                out = self.translator.translate_text(text, from_lang, to_lang)
+        except Exception as exc:
+            from translation.adapter import AlreadyInTargetLanguage
+            with self._translation_future_lock:
+                if self._translation_closed.is_set():
+                    return
+                self._translation_scheduled.discard(line_id)
+                if isinstance(exc, AlreadyInTargetLanguage):
+                    self._set_translation_status(line_id, "not_needed", str(exc))
                 else:
-                    out = self.translator.translate_general(text, from_lang, to_lang, topic=self._correction_topic())
-            except Exception as e:
-                print(f"[translate] line {line_id} error: {e}", flush=True)
-                out = ""
-            if out:
-                break
-        print(f"[translate] line {line_id}: {text[:30]!r} -> {out[:30]!r}", flush=True)
-        self._save_translation(line_id, out)
+                    print(f"[translate] line {line_id} error: {exc}", flush=True)
+                    self._set_translation_status(line_id, "failed", str(exc))
+            return
+        if not out:
+            with self._translation_future_lock:
+                if not self._translation_closed.is_set():
+                    self._translation_scheduled.discard(line_id)
+                    self._set_translation_status(line_id, "failed",
+                                                 "Translation returned no text.")
+            return
+        with self._translation_future_lock:
+            if self._translation_closed.is_set():
+                return
+            try:
+                self._save_translation(line_id, out)
+            except (OSError, ValueError, TypeError) as exc:
+                self._translation_scheduled.discard(line_id)
+                print(f"[translate] line {line_id} persistence error: {exc}", flush=True)
+                self._set_translation_status(
+                    line_id, "failed", f"Could not persist translation: {exc}"
+                )
+                return
+            self._set_translation_status(line_id, "ready")
 
     def _save_translation(self, line_id, out):
-        """Emit a line_translation to the frontend and persist it. Shared by the DeepSeek translate pool and the
-        Gummy backend (which translates inline). Persisted as {line number: translation}, reattached on reload;
-        guarded with a lock + atomic temp-file replace to prevent loss/corruption under concurrency."""
+        """Persist a finalized translation before notifying clients; existing map format stays readable."""
         if not out:
             return
+        if not _persist_translation_to_dir(self.rec.dir, line_id, out):
+            return
         self.emit({"type": "line_translation", "id": line_id, "text": out})
-        with self._trans_lock:
-            try:
-                p = self._translations_path()
-                data = {}
-                if os.path.exists(p):
-                    with open(p, encoding="utf-8") as f:
-                        data = json.load(f)
-                data[str(line_id)] = out
-                tmp = p + ".part"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False)
-                os.replace(tmp, p)
-            except Exception:
-                pass
+
+    def _drain_translation_pool(self):
+        pool = self.translate_pool
+        if pool is None:
+            return
+        with self._translation_future_lock:
+            futures = set(self._translation_futures)
+        if futures:
+            wait(futures, timeout=self._translation_drain_timeout_s)
+        with self._translation_future_lock:
+            pending = set(self._translation_futures)
+            pending_ids = {
+                self._translation_future_ids[future]
+                for future in pending if future in self._translation_future_ids
+            }
+            self._translation_closed.set()
+        for line_id in pending_ids:
+            self._set_translation_status(
+                line_id, "cancelled",
+                "Translation did not finish before recording stopped; retry is available.",
+            )
+            self._translation_scheduled.discard(line_id)
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=not pending, cancel_futures=True)
 
     def _ai_correct(self, line_id, ts, text, spans=None):
         # Cloud dialect model normalizes output text, which can still read
@@ -1206,6 +1725,13 @@ class Session:
         # manual rename > identity matched from the voiceprint library > default "Teacher/Student N"
         return self.names.get(sid) or self.spk.match_name(sid) or speaker_name(sid)
 
+    def caption_speaker_name(self, sid, confidence):
+        if self.names.get(sid):
+            return self.names[sid]
+        if not self.spk.enabled or confidence <= 0:
+            return "Unknown speaker"
+        return self.spk.match_name(sid) or speaker_name(sid)
+
     def rename(self, sid, name):
         old = self.name_of(sid)
         self.names[int(sid)] = name
@@ -1253,8 +1779,54 @@ class Session:
         except Exception:
             traceback.print_exc()
 
+    def _caption_count(self, key, amount=1):
+        with self._caption_metrics_lock:
+            self._caption_metrics[key] += amount
+
+    def _caption_drop(self, stage, reason):
+        with self._caption_metrics_lock:
+            reasons = self._caption_metrics[stage]
+            reasons[reason] = reasons.get(reason, 0) + 1
+
+    def _record_client_delivery(self, delivered, reason):
+        if delivered:
+            self._caption_count("client_delivered_captions")
+        else:
+            self._caption_drop("client_delivery_drops", reason)
+
+    def caption_pipeline_snapshot(self):
+        with self._caption_metrics_lock:
+            metrics = {
+                key: dict(value) if isinstance(value, dict) else value
+                for key, value in self._caption_metrics.items()
+            }
+        stream = self.sasr.diagnostics_snapshot() if self.sasr else self._last_stream_diagnostics
+        return {
+            "provider": dict(stream.get("provider", {})),
+            "stream": dict(stream.get("stream", {})),
+            "recovery_audio": dict(stream.get("recovery_audio", {})),
+            "normalization": {
+                "inputs": metrics["normalization_inputs"],
+                "captions": metrics["normalized_captions"],
+                "dropped_by_reason": metrics["normalization_drops"],
+            },
+            "persistence": {
+                "attempted": metrics["persistence_attempts"],
+                "persisted": metrics["persisted_captions"],
+                "failed": metrics["persistence_failures"],
+            },
+            "client_delivery": {
+                "attempted": metrics["client_delivery_attempts"],
+                "delivered": metrics["client_delivered_captions"],
+                "dropped_by_reason": metrics["client_delivery_drops"],
+            },
+        }
+
     def status(self):
         src = self.sasr or self.seg
+        cloud_status = (self.sasr.provider.status(self.sasr.session_id)
+                        if self.streaming and getattr(self.sasr.provider, "name", "") == "deepgram"
+                        else None)
         return {
             "type": "status",
             "running": self.running,
@@ -1267,15 +1839,41 @@ class Session:
             "asr_overload_drops": self.asr.overloaded,
             "asr_device": getattr(self.asr.backend, "device", None),
             "asr_compute_type": getattr(self.asr.backend, "compute_type", None),
-            "active_provider": self.cfg["asr"].get("backend", "whisper"),
-            "provider_state": (self.sasr.provider.status(self.sasr.session_id)["state"]
-                               if self.streaming and getattr(self.sasr.provider, "name", "") == "deepgram" else None),
-            "provider_error": (self.sasr.provider.status(self.sasr.session_id)["error"]
-                               if self.streaming and getattr(self.sasr.provider, "name", "") == "deepgram" else ""),
+            "active_provider": self.active_provider,
+            "asr_mode": self.asr_mode,
+            "connection_health": ("unavailable" if cloud_status
+                                  and cloud_status["state"] in ("failed", "closed")
+                                  else cloud_status["state"] if cloud_status else "local"),
+            "provider_state": cloud_status["state"] if cloud_status else None,
+            "provider_error": cloud_status["error"] if cloud_status else self.provider_error,
+            "fallback_status": self.fallback_status,
+            "fallback_notice": self.fallback_notice,
+            "caption_pipeline": self.caption_pipeline_snapshot(),
             "rtf": round(src.rtf if self.streaming else self.asr.rtf, 2),
             "streaming": self.streaming,
             "lines": self.rec.n,
             "overflow": getattr(self.cap, "overflow_count", 0),
+            "audio_capture": {
+                "source_sample_rate_hz": self.dev_info.get(
+                    "client_sample_rate_hz", self.dev_info.get("src_sr")),
+                "source_channels": self.dev_info.get(
+                    "client_channels", self.dev_info.get("channels")),
+                "output_sample_rate_hz": self.dev_info.get("output_sample_rate_hz", audio_mod.TARGET_SR),
+                "output_channels": self.dev_info.get("output_channels", 1),
+                "input_samples": getattr(self.cap, "input_samples", 0),
+                "output_samples": getattr(self.cap, "output_samples", 0),
+                "frames_enqueued": getattr(self.cap, "frames_enqueued", 0),
+                "overflow_frames": getattr(self.cap, "overflow_count", 0),
+                "dropped_samples": getattr(self.cap, "dropped_samples", 0),
+                "input_peak": round(getattr(self.cap, "input_peak", 0.0), 4),
+                "clipped_samples": getattr(self.cap, "clipped_samples", 0),
+            },
+            "vad_audio": ({
+                "input_samples": self.seg.input_samples,
+                "emitted_samples": self.seg.emitted_samples,
+                "rejected_samples": self.seg.rejected_samples,
+                "trimmed_samples": self.seg.trimmed_samples,
+            } if self.seg is not None else None),
             "word": self.word.status() if self.word is not None else None,
             "speakers": [{"id": s["id"], "name": self.name_of(s["id"]),
                           "seconds": s["seconds"], "utterances": s["utterances"]}
@@ -1294,6 +1892,8 @@ class App:
         self.sessions = {}
         self._academic_job = None
         self._study_jobs = {}
+        self._translation_retry_slots = asyncio.Semaphore(1)
+        self._translation_retry_inflight = set()
         self._caption_sockets = {}
         self.cid_user = {}        # {cid: voiceprint-library account id} -- computed from the token at connect time, used when recording starts / renaming
         self.cid_admin = {}       # {cid: bool} -- whether this connection's account is an admin; computed at connect (handle_cmd has no request in scope)
@@ -1336,27 +1936,45 @@ class App:
             f.write(t)
         return t
 
-    async def _safe_send(self, ws, data):
+    async def _safe_send(self, ws, data, on_result=None):
         try:
             await ws.send_str(data)
         except Exception:
-            pass
+            if on_result:
+                on_result(False, "send_failed")
+        else:
+            if on_result:
+                on_result(True, "")
 
-    def _send_soon(self, ws, msg):
+    def _send_soon(self, ws, msg, on_result=None):
         """Send a message to a connection from any thread (thread-safe). Recognition runs in worker threads and uses this to get back to the main loop."""
         if self.loop is None or ws is None or ws.closed:
+            if on_result:
+                on_result(False, "socket_unavailable")
             return
         data = json.dumps(msg, ensure_ascii=False)
-        self.loop.call_soon_threadsafe(
-            lambda: asyncio.ensure_future(self._safe_send(ws, data)))
+        try:
+            self.loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(self._safe_send(ws, data, on_result)))
+        except RuntimeError:
+            if on_result:
+                on_result(False, "event_loop_unavailable")
 
     def _emit_to_cid(self, cid):
         """Build an emit for a cid -- dynamically fetch the ws currently bound to that session (swapped to a new ws after reconnect).
         During the disconnect grace period ws is None and messages are dropped (the transcript still persists, resuming on reconnect)."""
         def emit(msg):
             ent = self.sessions.get(cid)
+            session = ent.get("s") if ent else None
+            is_caption = msg.get("type") == "line"
             if ent and ent.get("ws") is not None:
-                self._send_soon(ent["ws"], msg)
+                callback = (
+                    (lambda delivered, reason: session._record_client_delivery(delivered, reason))
+                    if is_caption and session is not None else None
+                )
+                self._send_soon(ent["ws"], msg, on_result=callback)
+            elif is_caption and session is not None:
+                session._record_client_delivery(False, "disconnected")
             elif ent is None and msg.get("type") == "error":
                 connection = self._caption_sockets.get(cid)
                 if connection:
@@ -1364,12 +1982,20 @@ class App:
         return emit
 
     # ---------- Meeting translator (isolated, cloud) ----------
-    # No login required for translate/minutes -- a not-logged-in user can use the tool (their history
-    # then lives only in their browser). History endpoints below DO require an account.
     async def meeting_ws(self, request):
         import meeting
+        user_key = self._req_user_key(request)
+        if not user_key:
+            return web.json_response({"error": "Authentication is required for cloud meeting translation."},
+                                     status=401)
+        from privacy import consent as privacy_consent
         return await meeting.meeting_ws(
-            request, check_token=self.check_token, make_ds=lambda: DeepSeek(self.cfg), on_open=self._open_ws.add)
+            request, check_token=self.check_token, user_key=user_key,
+            has_cloud_consent=lambda: (
+                user_key == "owner" or privacy_consent.has_consent(user_key, "third_party")
+            ),
+            make_ds=lambda: DeepSeek(self.cfg), on_open=self._open_ws.add,
+        )
 
     async def api_meeting_minutes(self, request):
         import meeting
@@ -1533,6 +2159,51 @@ class App:
         m[fid] = idx
         self._write_account_json(request, "class_files_index", m)
         return True
+
+    def _recording_reference_terms(self, request, session):
+        """Attach bounded local vocabulary from this account's course-matched files and saved syllabus."""
+        import class_files
+
+        context = " ".join(
+            [session.title or "", session.course_name or ""]
+            + [tag for tag in (session.subjects or []) if isinstance(tag, str)]
+        )
+        terms = []
+        try:
+            files = self._read_account_json(request, "class_files", []) or []
+            indexes = self._read_account_json(request, "class_files_index", {}) or {}
+            terms.extend(class_files.contextual_keyterms(context, indexes, files))
+        except Exception as exc:
+            print(f"[terms] Uploaded material vocabulary unavailable ({type(exc).__name__}).", flush=True)
+
+        try:
+            from syllabus import load_syllabus
+            from course_grounding import syllabus_text
+
+            names = [session.course_name, session.title] + list(session.subjects or [])
+            seen_names = set()
+            for name in names:
+                name = str(name or "").strip()
+                if not name or name.casefold() in seen_names:
+                    continue
+                seen_names.add(name.casefold())
+                syllabus = load_syllabus(self._records_root(), name)
+                if syllabus:
+                    terms.extend(class_files.extract_keyterms(name, syllabus_text(syllabus)))
+        except Exception as exc:
+            print(f"[terms] Saved syllabus vocabulary unavailable ({type(exc).__name__}).", flush=True)
+
+        unique, seen = [], set()
+        for term in terms:
+            clean = " ".join(str(term).split())
+            if clean and clean.casefold() not in seen:
+                seen.add(clean.casefold())
+                unique.append(clean)
+                if len(unique) >= 120:
+                    break
+        session.cfg["asr"]["_material_keyterms"] = unique
+        if unique:
+            print(f"[terms] Attached {len(unique)} course-reference terms for ASR biasing and highlighting.", flush=True)
 
     async def _store_class_file(self, request, name, ext, src_path, size):
         """Register an already-stored file into the class library + kick off indexing. Returns its meta."""
@@ -1750,7 +2421,7 @@ class App:
                 if msg.type != WSMsgType.TEXT:
                     continue
                 try:
-                    await self.handle_cmd(json.loads(msg.data), ws, cid)
+                    await self.handle_cmd(json.loads(msg.data), ws, cid, request=request)
                 except Exception as e:
                     traceback.print_exc()
                     await ws.send_str(json.dumps(
@@ -1776,7 +2447,7 @@ class App:
                 self.cid_admin.pop(cid, None)
         return ws
 
-    async def handle_cmd(self, m, ws, cid):
+    async def handle_cmd(self, m, ws, cid, request=None):
         cmd = m.get("cmd")
         emit = self._emit_to_cid(cid)            # send only to this cid's current connection
         ent = self.sessions.get(cid)
@@ -1805,13 +2476,21 @@ class App:
                     emit({"type": "error",
                           "msg": "Guardian consent required: Learners under 18 require verified parental/guardian consent under DPDP Act."})
                     return
-            requested_backend = m.get("backend") or self.cfg.get("asr", {}).get("backend", "whisper")
+            requested_backend = (m.get("backend") or self.cfg.get("asr", {}).get("mode")
+                                 or self.cfg.get("asr", {}).get("backend", "whisper"))
+            if not isinstance(requested_backend, str):
+                requested_backend = "auto"
+            requested_backend = {"automatic": "auto", "cloud": "deepgram", "offline": "whisper"}.get(
+                requested_backend, requested_backend)
+            cloud_authorized = m.get("cloud_authorized") is True
+            cloud_consent = (not user_key or user_key == "owner"
+                             or privacy_consent.has_consent(user_key, "third_party"))
             if requested_backend == "deepgram":
-                if m.get("cloud_authorized") is not True:
+                if not cloud_authorized:
                     emit({"type": "error",
                           "msg": "Select the cloud-processing authorization before sending classroom audio to Deepgram."})
                     return
-                if user_key and user_key != "owner" and not privacy_consent.has_consent(user_key, "third_party"):
+                if not cloud_consent:
                     emit({"type": "error",
                           "msg": "External cloud processing consent is required in Privacy settings before using Deepgram."})
                     return
@@ -1849,25 +2528,61 @@ class App:
                     if k == "model" and m[k] == m.get("backend"):
                         continue
                     cfg["asr"][k] = m[k]
-            # In India deployment, route to supported backends and fallback safely
-            b = cfg["asr"].get("backend", "whisper")
-            if b.startswith("aliyun") or b not in ("whisper", "sarvam", "bhashini", "zipformer", "indicconformer", "deepgram"):
+            # Resolve the requested mode before starting any provider. Automatic never
+            # opens a cloud connection without both per-recording and account consent.
+            requested_backend = m.get("backend") or requested_backend
+            if not isinstance(requested_backend, str):
+                requested_backend = "auto"
+            requested_backend = {"automatic": "auto", "cloud": "deepgram", "offline": "whisper"}.get(
+                requested_backend, requested_backend)
+            try:
+                translation_pair = resolve_translation_pair(m)
+                configure_whisper_language(cfg["asr"], m)
+            except (TranslationLanguageError, ValueError) as exc:
+                self.sessions.pop(cid, None)
+                emit({"type": "error", "msg": str(exc)})
+                return
+            mode = "auto" if requested_backend == "auto" else (
+                "cloud" if requested_backend == "deepgram" else "offline")
+            auto_local_reason = ""
+            b = requested_backend
+            if mode == "auto":
+                b, cfg["asr"]["automatic_fallback"], auto_local_reason = (
+                    resolve_automatic_backend(cfg, cloud_authorized, cloud_consent)
+                )
+            elif mode == "cloud":
+                b = "deepgram"
+                cfg["asr"]["_deepgram_authorized"] = True
+                from asr.providers.deepgram import DeepgramProvider
+                availability_error = DeepgramProvider(cfg).unavailable()
+                if availability_error:
+                    self.sessions.pop(cid, None)
+                    emit({"type": "error", "msg": availability_error})
+                    return
+            elif b not in ("whisper", "deepgram"):
                 b = "whisper"
-            elif b == "indicconformer":
-                b = "whisper"
+            cfg["asr"]["mode"] = mode
+            cfg["asr"]["auto_local_reason"] = auto_local_reason
             cfg["asr"]["backend"] = b
             if b == "whisper":
                 cfg["asr"]["streaming"] = False
-                configure_whisper_language(cfg["asr"], m)
             elif b == "deepgram":
-                cfg["asr"]["_deepgram_authorized"] = m.get("cloud_authorized") is True
                 cfg["asr"]["streaming"] = True
-                recognized_language = m.get("recognition_language")
-                cfg["asr"]["language"] = recognized_language if recognized_language in ("en", "en-IN", "hi", "mr", "classroom") else "classroom"
             # overlapping-speech separation works per VAD segment, so it can't ride the continuous streaming path.
             # When it's on, keep the user's chosen model but run it in its offline whole-sentence form (same model,
             # segment-by-segment) -- so any model, including the cloud ones, can be used with separation.
             if m.get("separate_multi"):
+                if mode == "cloud":
+                    self.sessions.pop(cid, None)
+                    emit({"type": "error", "msg": "Speaker separation requires offline transcription; choose Automatic or Offline mode."})
+                    return
+                if mode == "auto":
+                    cfg["asr"]["automatic_fallback"] = False
+                    cfg["asr"]["backend"] = b = "whisper"
+                    cfg["asr"]["_deepgram_authorized"] = False
+                    cfg["asr"]["auto_local_reason"] = (
+                        "Automatic mode is using offline transcription because speaker separation requires local audio."
+                    )
                 cfg["asr"]["force_offline"] = True
                 cfg["asr"]["streaming"] = False
             if m.get("new_para_gap_ms") is not None:
@@ -1911,6 +2626,14 @@ class App:
                         to_word=bool(m.get("to_word")),
                         word_doc=m.get("word_doc") or "active",
                         append_sid=append_sid, user_key=user_key)
+            client_sample_rate = m.get("capture_sample_rate_hz")
+            client_channels = m.get("capture_channel_count")
+            if (type(client_sample_rate) is int and 8000 <= client_sample_rate <= 192000
+                    and type(client_channels) is int and 1 <= client_channels <= 8):
+                s.client_audio_format = {
+                    "client_sample_rate_hz": client_sample_rate,
+                    "client_channels": client_channels,
+                }
             s.user_key = user_key                       # this recording's owning account -> private voiceprint library + data isolation
             # Started from a timetable entry: remember which lesson day it belongs to, so recording a class
             # early still files under that class rather than under the day it happened to be recorded.
@@ -1920,18 +2643,8 @@ class App:
             s.ai_correct = bool(m.get("ai_correct"))    # AI real-time correction toggle
             s.smart_seg = bool(m.get("smart_seg"))      # AI smart segmentation toggle
             s.separate_multi = bool(m.get("separate_multi"))  # opt-in overlapping-speech separation (experimental)
-            # live translation subtitles: source/target language codes; off when equal.
-            _valid_langs = ('zh', 'en', 'fr', 'de', 'it', 'ja', 'ko', 'es', 'ru')
-            tf = m.get("translate_from")
-            tt = m.get("translate_to")
-            if not tf and not tt:   # back-compat with the old translate_mode / translate_en boolean
-                _old = m.get("translate_mode") or ('en2zh' if m.get("translate_en") else 'off')
-                tf, tt = {'en2zh': ('en', 'zh'), 'zh2en': ('zh', 'en')}.get(_old, ('zh', 'zh'))
-            s.translate_from = tf if tf in _valid_langs else 'zh'
-            s.translate_to = tt if tt in _valid_langs else 'zh'
-            # Gummy cloud backend: multilingual recognition. It's told which language to recognize (translate_from);
-            # translation goes through DeepSeek like every other model (Gummy's own translation reaches only a few
-            # targets), so all target languages work uniformly.
+            # Subtitle languages are validated separately from ASR language selection.
+            s.translate_from, s.translate_to = translation_pair
             s.gummy = (cfg["asr"].get("backend") == "aliyun_gummy")
             if s.gummy:
                 cfg["asr"]["gummy"] = {"source": s.translate_from}
@@ -1953,8 +2666,9 @@ class App:
                                      if r.get("enabled", True) and r.get("from")]
                     hw = (course.get("hotwords") or "").strip()
                     if hw:
-                        base = (cfg["asr"].get("hotwords") or "").strip()
-                        s.cfg["asr"]["hotwords"] = (base + " " + hw).strip()
+                        s.cfg["asr"]["_course_hotwords"] = hw
+            if request is not None:
+                self._recording_reference_terms(request, s)
             self.sessions[cid]["s"] = s                  # fill the slot we reserved above
             try:
                 info = await asyncio.get_running_loop().run_in_executor(None, s.start)
@@ -2683,17 +3397,12 @@ class App:
         ref_sid = body.get("sid") or (os.path.basename(body["dir"]) if body.get("dir") else None)
         if ref_sid and not self._owns_session(request, ref_sid):
             return web.json_response({"error": "Access denied to this session"}, status=403)
-        lines = body.get("lines") or []
-        if not lines:
-            # if no transcript is provided, read the one stored on the server.
-            # build the path from the ownership-checked ref_sid (basename), never the raw client `dir`,
-            # so the read stays inside this owner's own session directory.
-            d = self._session_dir(ref_sid) if ref_sid else None
-            if d and os.path.isdir(d):
-                p = os.path.join(d, "transcript.jsonl")
-                raw = self._read_bytes(p)
-                if raw:
-                    lines = [json.loads(x) for x in raw.decode("utf-8").splitlines() if x.strip()]
+        try:
+            language = summary_language(body.get("lang"))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        _, saved_lines = self._load_lines(ref_sid) if ref_sid else (None, None)
+        lines = saved_lines if saved_lines is not None else body.get("lines") or []
         if not lines:
             return web.json_response({"error": "No transcription content available to summarize"}, status=400)
 
@@ -2706,7 +3415,6 @@ class App:
             return web.json_response({"error": "Lecture summaries require loopback Ollama"}, status=503)
         # recognize this session's blackboard shots and fold them into the summary
         board = ""
-        sid = body.get("sid")
         sdir = self._session_dir(ref_sid) if ref_sid else None   # ownership-checked sid, not raw client `dir`
         if sdir and os.path.isdir(sdir):
             try:
@@ -2766,20 +3474,20 @@ class App:
                 text = "\n".join(str(l.get("text", "")) for l in lines)
                 picks = _cf.pick_relevant(text, idx, lib)
             if picks:
-                materials = _cf.load_materials(d, picks, lib)
+                materials = await asyncio.to_thread(_cf.load_materials, d, picks, lib)
                 used_files = [m["name"] for m in materials]
         except Exception:
             materials, used_files = [], []
         try:
             out = await self._run_academic_job(
                 ds, ds.summarize, lines, body.get("title"), board,
-                body.get("lang") or "zh-Hans", syllabus, materials)
+                language, syllabus, materials)
         except web.HTTPServiceUnavailable as exc:
             return web.json_response({"error": exc.reason}, status=503)
         except Exception as e:
             return web.json_response({"error": f"DeepSeek call failed: {e}"}, status=502)
         if used_files:
-            out["used_files"] = used_files   # so the UI can say which material was folded in
+            out["used_files"] = used_files  # Supplemental references selected for this lecture
         return web.json_response(out)
 
     async def api_sessions(self, request):
@@ -2884,18 +3592,32 @@ class App:
                 nm = names.get(str(l.get("speaker_id")))
                 if nm:
                     l["speaker"] = nm
-        # Subtitles: reattach saved translations from translations.json to their lines
+        # Attach independently persisted subtitles and their lifecycle state.
         try:
-            tp = os.path.join(d, "translations.json")
-            if os.path.exists(tp):
-                with open(tp, encoding="utf-8") as f:
+            translation_path = os.path.join(d, "translations.json")
+            trans = {}
+            if os.path.exists(translation_path):
+                with open(translation_path, encoding="utf-8") as f:
                     trans = json.load(f)
-                for l in lines:
-                    zh = trans.get(str(l.get("id")))
-                    if zh:
-                        l["translation"] = zh
-        except Exception:
-            pass
+            status_path = os.path.join(d, "translation_status.json")
+            states = {}
+            if os.path.exists(status_path):
+                with open(status_path, encoding="utf-8") as f:
+                    states = json.load(f)
+            for line in lines:
+                key = str(line.get("id"))
+                translated = trans.get(key)
+                if isinstance(translated, str) and translated:
+                    line["translation"] = translated
+                    line["translation_status"] = "ready"
+                    continue
+                state = states.get(key)
+                if isinstance(state, dict) and isinstance(state.get("status"), str):
+                    line["translation_status"] = state["status"]
+                    if state.get("error"):
+                        line["translation_error"] = state["error"]
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"[translate] failed to load saved subtitles for {sid}: {exc}", flush=True)
         return d, lines
 
     # ---------- manual key/define marks (marks.json, works live and in history) ----------
@@ -3231,17 +3953,31 @@ class App:
             m = await request.json()
         except Exception:
             return web.json_response({"error": "Invalid parameters"}, status=400)
+        if not isinstance(m, dict):
+            return web.json_response({"error": "Invalid parameters"}, status=400)
+        previous = self._load_summary(sid) or {}
+        if not isinstance(previous, dict):
+            previous = {}
+        try:
+            language = summary_language(m.get("summary_language", previous.get("summary_language")))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        sections = m.get("evidence_sections", previous.get("evidence_sections"))
+        citations = m.get("summary_citations", previous.get("summary_citations"))
         data = {
             "summary": str(m.get("summary") or ""),
             "key_points": list(m.get("key_points") or []),
-            "evidence_sections": m["evidence_sections"][:48] if isinstance(m.get("evidence_sections"), list) else [],
+            "evidence_sections": sections[:48] if isinstance(sections, list) else [],
+            "summary_citations": citations[:56] if isinstance(citations, list) else [],
+            "summary_language": language,
             "corrections": list(m.get("corrections") or []),
-            "applied": list(m.get("applied") or []),   # errors already fixed with one click; the frontend uses this to hide the entry
+            "applied": list(m.get("applied") or []),
             "at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
-        with open(self._summary_path(sid), "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.flush()
+        try:
+            _atomic_json_write(self._summary_path(sid), data)
+        except OSError:
+            return web.json_response({"error": "Summary could not be saved"}, status=500)
         # sync the summary into PG (summary/key_points/has_summary); files remain the source of truth
         try:
             recordings_db.upsert_recording(
@@ -3433,23 +4169,122 @@ class App:
             return web.json_response({"error": "Invalid or missing token"}, status=401)
         try:
             body = await request.json()
-            text = str(body.get("text") or "")
-            src = str(body.get("source_lang") or "en")
-            tgt = str(body.get("target_lang") or "hi")
+            text = body.get("text", "")
+            src = body.get("source_lang", "en")
+            tgt = body.get("target_lang", "hi")
+            if not isinstance(text, str):
+                raise ValueError("text must be a string")
+            validate_translation_pair(src, tgt)
+        except TranslationLanguageError as exc:
+            return web.json_response({"error": str(exc), "code": "unsupported_language"}, status=400)
         except Exception:
             return web.json_response({"error": "Invalid parameters"}, status=400)
         from translation import TranslationAdapter
+        from translation.adapter import AlreadyInTargetLanguage
         adapter = TranslationAdapter(self.cfg)
         try:
             translated = await asyncio.get_running_loop().run_in_executor(
                 None, adapter.translate_text, text, src, tgt
             )
+        except AlreadyInTargetLanguage:
+            return web.json_response({
+                "status": "already_target", "source_lang": src, "target_lang": tgt,
+            })
         except PermissionError as exc:
             return web.json_response({"error": str(exc), "code": "translation_unavailable"}, status=503)
         except (OSError, ValueError):
             return web.json_response({"error": "Translation failed. The source text is unchanged.",
                                       "code": "translation_failed"}, status=502)
-        return web.json_response({"translated_text": translated, "source_lang": src, "target_lang": tgt})
+        return web.json_response({
+            "status": "translated", "translated_text": translated,
+            "source_lang": src, "target_lang": tgt,
+        })
+
+    async def api_retry_translation(self, request):
+        if not self.check_token(request):
+            return web.json_response({"error": "Invalid or missing token"}, status=401)
+        sid = request.match_info["sid"]
+        if not self._owns_session(request, sid):
+            return web.json_response({"error": "Access denied to this session"}, status=403)
+        _, lines = self._load_lines(sid)
+        if lines is None:
+            return web.json_response({"error": "Record not found"}, status=404)
+        try:
+            line_id = int(request.match_info["line_id"])
+            line = next((item for item in lines if item.get("id") == line_id), None)
+            if line is None:
+                return web.json_response({"error": "Caption not found"}, status=404)
+            directory = self._session_dir(sid)
+            with open(os.path.join(directory, "meta.json"), encoding="utf-8") as handle:
+                meta = json.load(handle)
+            source, target = validate_translation_pair(
+                meta.get("translate_from"), meta.get("translate_to")
+            )
+        except (OSError, ValueError, TypeError, TranslationLanguageError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if line.get("translation"):
+            return web.json_response({
+                "status": "translated", "translated_text": line["translation"],
+                "source_lang": source, "target_lang": target,
+            })
+
+        retry_key = (os.path.normcase(os.path.abspath(directory)), line_id)
+        if retry_key in self._translation_retry_inflight:
+            return web.json_response({"error": "Translation retry is already in progress."}, status=409)
+        if self._translation_retry_slots.locked():
+            return web.json_response({"error": "Translation retry capacity is busy; try again shortly."},
+                                     status=429)
+        await self._translation_retry_slots.acquire()
+        self._translation_retry_inflight.add(retry_key)
+        try:
+            from translation import TranslationAdapter
+            from translation.adapter import AlreadyInTargetLanguage
+            try:
+                adapter = TranslationAdapter(self.cfg)
+                translated = await asyncio.get_running_loop().run_in_executor(
+                    None, adapter.translate_text, line.get("text", ""), source, target
+                )
+                _persist_translation_to_dir(directory, line_id, translated)
+            except AlreadyInTargetLanguage as exc:
+                try:
+                    _persist_translation_status_to_dir(
+                        directory, line_id, "not_needed", str(exc)
+                    )
+                except (OSError, ValueError, TypeError) as persist_exc:
+                    return web.json_response({
+                        "error": f"Translation status could not be saved: {persist_exc}",
+                        "code": "translation_persistence_failed",
+                    }, status=502)
+                return web.json_response({
+                    "status": "already_target", "source_lang": source, "target_lang": target,
+                })
+            except PermissionError as exc:
+                try:
+                    _persist_translation_status_to_dir(directory, line_id, "unavailable", str(exc))
+                except (OSError, ValueError, TypeError) as persist_exc:
+                    return web.json_response({
+                        "error": f"{exc}; translation status could not be saved: {persist_exc}",
+                        "code": "translation_persistence_failed",
+                    }, status=502)
+                return web.json_response({"error": str(exc), "code": "translation_unavailable"}, status=503)
+            except (OSError, ValueError, TypeError) as exc:
+                try:
+                    _persist_translation_status_to_dir(directory, line_id, "failed", str(exc))
+                except (OSError, ValueError, TypeError) as persist_exc:
+                    return web.json_response({
+                        "error": f"{exc}; translation status could not be saved: {persist_exc}",
+                        "code": "translation_persistence_failed",
+                    }, status=502)
+                return web.json_response({
+                    "error": f"Translation retry failed: {exc}", "code": "translation_failed",
+                }, status=502)
+            return web.json_response({
+                "status": "translated", "translated_text": translated,
+                "source_lang": source, "target_lang": target,
+            })
+        finally:
+            self._translation_retry_inflight.discard(retry_key)
+            self._translation_retry_slots.release()
 
     # ---------- reference material: course syllabus ----------
     async def api_syllabus_list(self, request):
@@ -3605,6 +4440,18 @@ class App:
             return web.json_response({"error": "Invalid or missing token"}, status=401)
         if not self.is_admin(request):
             return web.json_response({"error": "Only administrators can manage the voiceprint library"}, status=403)
+        key = self._req_user_key(request)
+        from privacy import consent as privacy_consent
+        has_consent = (
+            bool(self.cfg.get("speaker", {}).get("enabled", False))
+            if key == "owner"
+            else bool(key and privacy_consent.has_consent(key, "voiceprint"))
+        )
+        if not has_consent:
+            return web.json_response(
+                {"error": "Explicit voiceprint consent is required before enrollment."},
+                status=403,
+            )
         import voiceprint
         try:
             m = await request.json()
@@ -3614,7 +4461,6 @@ class App:
         if not name:
             return web.json_response({"error": "Please provide a name"}, status=400)
         root = self._records_root()
-        key = self._req_user_key(request)
         emb = m.get("embedding")
         if isinstance(emb, list) and len(emb) >= 8:
             vid = voiceprint.upsert_voice(root, name, emb, key=key)
@@ -3882,7 +4728,7 @@ class App:
             tag = (m.get("tag") or "").strip()   # if tag is given, aggregate by subject tag; otherwise by same-named course
             refresh = bool(m.get("refresh"))
             ai_only = bool(m.get("ai_only"))   # with no recordings, let the AI generate from just the course name/tag
-            lang = m.get("lang") or "zh-Hans"   # UI language for the generated text
+            lang = m.get("lang") or "en"   # UI language for the generated text
         except Exception:
             return web.json_response({"error": "Invalid parameters"}, status=400)
         if not name and not tag:
@@ -3957,7 +4803,7 @@ class App:
         if any(identifier not in authorized for identifier in file_ids):
             raise PermissionError("An attached course material file is not accessible")
         materials = load_materials(self._class_files_dir(request), file_ids, inventory)
-        supporting = [{"source_type": "document", "label": item["name"], "text": item["text"]}
+        supporting = [{"source_type": "document", "file_id": item["id"], "label": item["name"], "text": item["text"]}
                       for item in materials]
         syllabus = load_syllabus(self._records_root(), tag or name)
         if syllabus:
@@ -3965,22 +4811,24 @@ class App:
                                "text": syllabus_text(syllabus)[:6000]})
         return lectures, supporting, sorted(board_signatures)
 
+    async def _academic_course_sources(self, body, request):
+        name, tag = str(body.get("name") or "").strip(), str(body.get("tag") or "").strip()
+        file_ids = body.get("file_ids") or []
+        if (not (name or tag) or max(len(name), len(tag)) > 160 or not isinstance(file_ids, list)
+                or len(file_ids) > 4 or any(not isinstance(item, str) or not re.fullmatch(r"[\w-]+", item)
+                                           for item in file_ids)):
+            raise ValueError("Specify a course or subject and up to four document IDs")
+        sources = await asyncio.to_thread(
+            self._course_grounded_inputs, name, tag, list(dict.fromkeys(file_ids)), request)
+        return name, tag, sources
+
     async def _course_grounded(self, request, kind):
         if not self.check_token(request):
             return web.json_response({"error": "Invalid or missing token"}, status=401)
         try:
             body = await request.json()
-            name, tag = str(body.get("name") or "").strip(), str(body.get("tag") or "").strip()
-            language = str(body.get("lang") or "en")
-            file_ids = body.get("file_ids") or []
-            if (not (name or tag) or len(name or tag) > 160 or not isinstance(file_ids, list)
-                    or len(file_ids) > 4 or any(not isinstance(item, str) or not re.fullmatch(r"[\w-]+", item)
-                                               for item in file_ids)):
-                raise ValueError("Specify a course or subject and up to four document IDs")
-            if not re.fullmatch(r"[A-Za-z-]{2,16}", language):
-                language = "en"
-            lectures, supporting, board_signatures = await asyncio.to_thread(
-                self._course_grounded_inputs, name, tag, list(dict.fromkeys(file_ids)), request)
+            language = summary_language(body.get("lang"))
+            name, tag, (lectures, supporting, board_signatures) = await self._academic_course_sources(body, request)
         except PermissionError as exc:
             return web.json_response({"error": str(exc)}, status=403)
         except (ValueError, TypeError, AttributeError, OSError) as exc:
@@ -4259,7 +5107,22 @@ class App:
             return web.json_response({"error": "Question cannot be empty"}, status=400)
         if body.get("sid") and not self._owns_session(request, body["sid"]):
             return web.json_response({"error": "Access denied to this session"}, status=403)
-        lines = await self._lines_for(body)
+        references = None
+        title = body.get("title")
+        if body.get("name") or body.get("tag") or "file_ids" in body:
+            if body.get("sid") or body.get("lines"):
+                return web.json_response({"error": "Choose either a lecture or a course for this question"}, status=400)
+            try:
+                from course_grounding import course_evidence
+                name, tag, (lectures, supporting, _) = await self._academic_course_sources(body, request)
+                lines, references = course_evidence(lectures, supporting)
+                title = tag or name
+            except PermissionError as exc:
+                return web.json_response({"error": str(exc)}, status=403)
+            except (ValueError, TypeError, AttributeError, OSError) as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+        else:
+            lines = await self._lines_for(body)
         if not lines:
             return web.json_response({"error": "No transcription content for this session"}, status=400)
         ds = DeepSeek(self.cfg)
@@ -4268,7 +5131,7 @@ class App:
         if not ds.ready:
             return web.json_response({"error": ds.unavailable_reason}, status=503)
         try:
-            out = await self._run_academic_job(ds, ds.ask, lines, question, body.get("history"), body.get("title"))
+            out = await self._run_academic_job(ds, ds.ask, lines, question, body.get("history"), title, references)
         except web.HTTPServiceUnavailable as exc:
             return web.json_response({"error": exc.reason}, status=503)
         except Exception as e:

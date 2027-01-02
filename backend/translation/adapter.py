@@ -1,13 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Translation adapter supporting English and the 22 Eighth Schedule Indian languages.
-
-Languages:
-  Assamese (as), Bengali (bn), Bodo (brx), Dogri (doi), Gujarati (gu),
-  Hindi (hi), Kannada (kn), Kashmiri (ks), Konkani (kok), Maithili (mai),
-  Malayalam (ml), Manipuri (mni), Marathi (mr), Nepali (ne), Odia (or),
-  Punjabi (pa), Sanskrit (sa), Santali (sat), Sindhi (sd), Tamil (ta),
-  Telugu (te), Urdu (ur), and English (en).
-"""
+"""Local subtitle translation adapter for the currently validated language set."""
 
 from __future__ import annotations
 
@@ -22,6 +14,13 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 from llm.client import LLMClient
+from translation.languages import (
+    LANGUAGES,
+    MIXED_SOURCE,
+    TranslationLanguageError,
+    language_name,
+    validate_translation_pair,
+)
 
 SCHEDULED_LANGUAGES: Dict[str, str] = {
     "en": "English",
@@ -54,9 +53,17 @@ class TranslationAdapter:
     def __init__(self, cfg: Optional[Dict[str, Any]] = None):
         self.cfg = cfg or {}
         self.llm = LLMClient(cfg)
+        translation_cfg = self.cfg.get("translation") or {}
+        timeout = max(1, min(120, int(translation_cfg.get("timeout_s", 20))))
+        self.llm.timeout = min(self.llm.timeout, timeout)
 
     def is_supported(self, lang_code: str) -> bool:
-        return lang_code.lower() in SCHEDULED_LANGUAGES
+        return lang_code in {code for code, item in LANGUAGES.items()
+                             if item.get("validated") is True}
+
+    @property
+    def local_ready(self) -> bool:
+        return self.llm.provider == "ollama" and self.llm.is_local and self.llm.ready
 
     def translate_text(
         self,
@@ -64,27 +71,47 @@ class TranslationAdapter:
         source_lang: str = "en",
         target_lang: str = "hi",
     ) -> str:
-        """Translate text between English and Indian scheduled languages on demand."""
+        """Translate a finalized subtitle locally without treating unchanged source as success."""
+        validate_translation_pair(source_lang, target_lang)
         if not text or not text.strip():
             return ""
 
-        src_name = SCHEDULED_LANGUAGES.get(source_lang.lower(), source_lang)
-        tgt_name = SCHEDULED_LANGUAGES.get(target_lang.lower(), target_lang)
+        if source_lang == target_lang:
+            raise AlreadyInTargetLanguage("Caption already matches the selected target language")
+        if self.llm.provider != "ollama" or not self.llm.is_local:
+            raise PermissionError("Subtitle translation requires loopback Ollama")
+        if not self.llm.ready:
+            raise PermissionError(self.llm.unavailable_reason)
 
-        if source_lang.lower() == target_lang.lower():
-            return text
-
+        src_name = language_name(source_lang)
+        tgt_name = language_name(target_lang)
         sys_prompt = (
-            f"You are a professional academic translator specializing in Indian languages. "
-            f"Translate the following lecture transcript text from {src_name} to {tgt_name}. "
-            f"Retain mathematical formulas, LaTeX symbols, and technical variables unchanged. "
-            f"Output ONLY the translated text without commentary."
+            "You are a faithful classroom subtitle translator. Return one strict JSON object with "
+            'exactly the fields {"status":"translated"|"already_target","text":"..."}. '
+            f"The requested target is {tgt_name}. The source hint is {src_name}; for the mixed "
+            "source hint, detect English, Hindi, and Marathi independently within the caption. "
+            "Even with a single-language source hint, preserve any English/Hindi/Marathi code-switches. "
+            "Translate all meaningful speech into the target language, but preserve technical terms, "
+            "acronyms, proper names, equations, variables, units, and numbers. Preserve negation and "
+            "all factual relationships exactly. Do not add explanations or content. If all speech is "
+            "already in the target language, return status already_target and the exact original text."
         )
-
-        res = self.llm.chat(sys_prompt, text, retries=1)
-        if not isinstance(res, str) or not res.strip() or res.strip() == text.strip():
+        payload = json.dumps(
+            {"source_hint": source_lang, "target": target_lang, "text": text},
+            ensure_ascii=False,
+        )
+        res = self.llm.chat(
+            sys_prompt, payload, retries=0, temperature=0, json_object=True,
+            max_tokens=max(128, min(1024, len(text) * 3)),
+        )
+        if not isinstance(res, dict) or not isinstance(res.get("text"), str):
+            raise ValueError("The translation model did not return the required response")
+        if res.get("status") == "already_target" and res["text"] == text:
+            raise AlreadyInTargetLanguage("Caption is already in the selected target language")
+        translated = res["text"].strip()
+        if res.get("status") != "translated" or not translated or translated == text.strip():
             raise ValueError("The translation model did not produce a distinct translation")
-        return res.strip()
+        return translated
 
     def translate_summary(
         self,
@@ -106,3 +133,7 @@ class TranslationAdapter:
         if not isinstance(res, dict) or res.keys() != summary_data.keys():
             raise ValueError("The translation model did not return the expected summary fields")
         return res
+
+
+class AlreadyInTargetLanguage(ValueError):
+    """The caption is already in the requested target language; no translation is needed."""

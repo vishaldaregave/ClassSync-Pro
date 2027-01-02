@@ -1,0 +1,82 @@
+[
+  {
+    "id": "english_to_hindi_engineering",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "The gradient of the loss function is calculated using backpropagation.",
+    "reference": "हानि फलन का ग्रेडिएंट बैकप्रोपेगेशन का उपयोग करके गणना किया जाता है.",
+    "checks": ["gradient", "loss function", "backpropagation"]
+  },
+  {
+    "id": "english_to_marathi_engineering",
+    "source_lang": "en",
+    "target_lang": "mr",
+    "text": "The database index reduces the number of disk reads during a query.",
+    "reference": "डेटाबेस इंडेक्स क्वेरीदरम्यान डिस्क रीड्सची संख्या कमी करतो.",
+    "checks": ["database index", "disk reads", "query"]
+  },
+  {
+    "id": "hindi_to_english",
+    "source_lang": "hi",
+    "target_lang": "en",
+    "text": "किसी भी डेटा को बदलने से पहले उसकी एक बैकअप कॉपी बनाइए।",
+    "reference": "Create a backup copy of any data before changing it.",
+    "checks": ["backup", "before changing"]
+  },
+  {
+    "id": "marathi_to_english",
+    "source_lang": "mr",
+    "target_lang": "en",
+    "text": "विद्युत परिपथात प्रतिरोध वाढल्यास, समान व्होल्टेजसाठी विद्युत प्रवाह कमी होतो.",
+    "reference": "In an electric circuit, if resistance increases, the current decreases for the same voltage.",
+    "checks": ["resistance", "current", "same voltage"]
+  },
+  {
+    "id": "hinglish_to_hindi",
+    "source_lang": "auto",
+    "target_lang": "hi",
+    "text": "आज class में हमने backpropagation का gradient step समझा.",
+    "reference": "आज कक्षा में हमने बैकप्रोपेगेशन का ग्रेडिएंट चरण समझा.",
+    "checks": ["backpropagation", "gradient"]
+  },
+  {
+    "id": "marathi_english_code_switch",
+    "source_lang": "auto",
+    "target_lang": "en",
+    "text": "आजच्या lecture मध्ये आपण cache invalidation आणि memory consistency पाहणार आहोत.",
+    "reference": "In today's lecture, we will look at cache invalidation and memory consistency.",
+    "checks": ["cache invalidation", "memory consistency"]
+  },
+  {
+    "id": "mathematical_expression",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "For x = 3, y = 2x + 1, so y = 7.",
+    "reference": "x = 3 के लिए, y = 2x + 1, इसलिए y = 7.",
+    "checks": ["x = 3", "y = 2x + 1", "y = 7"]
+  },
+  {
+    "id": "acronym_and_proper_noun",
+    "source_lang": "en",
+    "target_lang": "mr",
+    "text": "The CPU executes the RISC-V instruction after the cache lookup.",
+    "reference": "कॅशे लुकअपनंतर CPU RISC-V सूचना कार्यान्वित करतो.",
+    "checks": ["CPU", "RISC-V", "cache"]
+  },
+  {
+    "id": "negation_and_numbers",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "Do not divide by zero; the measured voltage is 5.0 volts, not 50 volts.",
+    "reference": "शून्य से भाग न दें; मापा गया वोल्टेज 5.0 वोल्ट है, 50 वोल्ट नहीं.",
+    "checks": ["not", "5.0", "50"]
+  },
+  {
+    "id": "already_target_language",
+    "source_lang": "auto",
+    "target_lang": "hi",
+    "text": "यह मान शून्य है।",
+    "reference": "यह मान शून्य है।",
+    "checks": ["already_target"]
+  }
+]

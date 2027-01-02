@@ -8,6 +8,11 @@ interface SummaryTabProps {
   keyPoints: string[];
   evidenceSections?: SummaryEvidenceSection[];
   onSeekEvidence?: (seconds: number) => void;
+  summaryCitations?: SummaryEvidenceSection['evidence'];
+  summaryLanguage: string;
+  onSummaryLanguage: (value: string) => void;
+  onRegenerate: () => void;
+  generating: boolean;
   corrections?: string[];
   /** Original error strings already one-click-replaced; hide these entries from the list */
   appliedCorrections?: string[];
@@ -41,6 +46,11 @@ export default function SummaryTab({
   keyPoints,
   evidenceSections,
   onSeekEvidence,
+  summaryCitations,
+  summaryLanguage,
+  onSummaryLanguage,
+  onRegenerate,
+  generating,
   corrections,
   transcriptText,
   appliedCorrections,
@@ -86,14 +96,42 @@ export default function SummaryTab({
   };
   return (
     <div className="space-y-5">
-      {!!evidenceSections?.length && (
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="text-sm">
+          Summary heading
+          <select className="ml-2 border rounded px-2 py-1" value={summaryLanguage}
+            onChange={(event) => onSummaryLanguage(event.target.value)}>
+            <option value="en">English</option>
+            <option value="hi">Hindi</option>
+            <option value="mr">Marathi</option>
+          </select>
+        </label>
+        <button className="rounded px-3 py-1 bg-background-100 text-sm disabled:opacity-50"
+          type="button" onClick={onRegenerate} disabled={generating}>
+          {generating ? 'Summary in progress' : summary ? 'Regenerate summary' : 'Generate summary'}
+        </button>
+      </div>
+      {!!summaryCitations?.length && (
+        <details className="bg-background-50 border border-background-200 rounded-xl p-4 text-sm">
+          <summary className="cursor-pointer font-semibold">Transcript citations</summary>
+          {summaryCitations.map((citation) => (
+            <blockquote key={`${citation.line_id}-${citation.quote}`} className="mt-2 whitespace-pre-wrap">
+              <button type="button" className="underline mr-2" onClick={() => onSeekEvidence?.(citation.start)}>
+                {citation.ts || `Line ${citation.line_id}`}
+              </button>
+              {citation.quote}
+            </blockquote>
+          ))}
+        </details>
+      )}
+      {!summaryCitations?.length && !!evidenceSections?.length && (
         <details className="bg-background-50 border border-background-200 rounded-xl p-4">
           <summary className="cursor-pointer text-sm font-semibold">Transcript excerpts behind the AI summary</summary>
           {evidenceSections.map((section) => (
             <section key={section.first_line_id} className="mt-3 text-sm">
               <h3 className="text-xs font-semibold">Lines {section.first_line_id}–{section.last_line_id}</h3>
               {section.evidence.map((item) => (
-                <blockquote key={`${item.line_id}-${item.quote}`} className="mt-1">
+                <blockquote key={`${item.line_id}-${item.quote}`} className="mt-1 whitespace-pre-wrap">
                   <button type="button" className="underline mr-2" onClick={() => onSeekEvidence?.(item.start)}>
                     {item.ts || `Line ${item.line_id}`}
                   </button>

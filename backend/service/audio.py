@@ -33,6 +33,28 @@ except Exception:
 TARGET_SR = 16000
 FRAME = 512  # frame length required by the VAD (= 32ms at 16k)
 
+
+def _enqueue_frames(capture, chunk):
+    for i in range(0, len(chunk), FRAME):
+        frame = chunk[i:i + FRAME]
+        try:
+            capture.frames.put_nowait(frame)
+        except queue.Full:
+            capture.overflow_count += 1
+            capture.dropped_samples += len(frame)
+        else:
+            capture.frames_enqueued += 1
+
+
+def _flush_audio_tail(capture):
+    tail = capture._tail
+    if tail.size:
+        frame = np.zeros(FRAME, dtype=np.float32)
+        frame[:len(tail)] = tail
+        _enqueue_frames(capture, frame)
+        capture._tail = np.zeros(0, dtype=np.float32)
+
+
 # the same physical mic gets listed once under each of the four host APIs. Reliability varies a lot; measured:
 #   WASAPI      —— first choice, low latency, stable
 #   MME         —— old API, works, slightly higher latency
@@ -220,6 +242,12 @@ class BrowserCapture:
         self.frames = queue.Queue(maxsize=4000)   # network jitter is larger than local capture, so give the buffer plenty of room
         self.level = 0.0
         self.overflow_count = 0
+        self.dropped_samples = 0
+        self.frames_enqueued = 0
+        self.input_samples = 0
+        self.output_samples = 0
+        self.input_peak = 0.0
+        self.clipped_samples = 0
         self._tail = np.zeros(0, dtype=np.float32)
         self._lock = threading.Lock()
         self._running = False
@@ -237,7 +265,13 @@ class BrowserCapture:
         """Receive the 16k mono Int16 little-endian byte stream pushed from the web page."""
         if not self._running or not data:
             return
+        if len(data) % 2:
+            raise ValueError("Browser audio must contain complete PCM16 samples")
         mono = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+        self.input_samples += len(mono)
+        if mono.size:
+            self.input_peak = max(self.input_peak, float(np.abs(mono).max()))
+            self.clipped_samples += int(np.count_nonzero(np.abs(mono) >= 32767 / 32768))
         with self._lock:
             buf = np.concatenate([self._tail, mono]) if self._tail.size else mono
             n = (buf.size // FRAME) * FRAME
@@ -245,16 +279,19 @@ class BrowserCapture:
             chunk = buf[:n]
             if n and self.agc:
                 chunk = self.agc.process(chunk)
+            self.output_samples += len(mono)
         if n:
             self.level = float(np.abs(chunk).max())
-            for i in range(0, n, FRAME):
-                try:
-                    self.frames.put_nowait(chunk[i:i + FRAME])
-                except queue.Full:
-                    self.overflow_count += 1
+            _enqueue_frames(self, chunk)
 
-    def stop(self):
+    def stop(self, pad_tail=True):
         self._running = False
+        with self._lock:
+            if pad_tail:
+                _flush_audio_tail(self)
+            elif self._tail.size:
+                _enqueue_frames(self, self._tail)
+                self._tail = np.zeros(0, dtype=np.float32)
 
 
 class Capture:
@@ -269,26 +306,37 @@ class Capture:
                        max_gain=a.get("max_gain", 15.0)) if a.get("enabled", True) else None
         self.on_error = on_error
         self.frames = queue.Queue(maxsize=2000)   # ~64 seconds of buffer, far more than normally needed
+        self.overflow_count = 0
+        self.dropped_samples = 0
+        self.frames_enqueued = 0
+        self.input_samples = 0
+        self.output_samples = 0
+        self.input_peak = 0.0
+        self.clipped_samples = 0
+        self._tail = np.zeros(0, dtype=np.float32)
         self._stream = None
         self._thread = None
         self._running = False
 
     def _feed(self, mono, up, down):
+        self.input_samples += len(mono)
+        if mono.size:
+            self.input_peak = max(self.input_peak, float(np.abs(mono).max()))
+            self.clipped_samples += int(np.count_nonzero(np.abs(mono) >= 0.999))
         if self.gain != 1.0:
             mono = mono * self.gain
         if up != down:
             mono = resample_poly(mono, up, down).astype(np.float32)
+        self.output_samples += len(mono)
         if self.agc:
             mono = self.agc.process(mono)
-        n = (mono.size // FRAME) * FRAME
-        chunk = mono[:n]
+        joined = np.concatenate([self._tail, mono]) if self._tail.size else mono
+        n = (joined.size // FRAME) * FRAME
+        self._tail = joined[n:].copy()
+        chunk = joined[:n]
         if n:
             self.level = float(np.abs(chunk).max())
-            for i in range(0, n, FRAME):
-                try:
-                    self.frames.put_nowait(chunk[i:i + FRAME])
-                except queue.Full:
-                    pass   # if processing can't keep up, drop frames—better to drop than to stall capture
+            _enqueue_frames(self, chunk)
 
     def start(self):
         if self.loopback:
@@ -422,3 +470,4 @@ class Capture:
         if self._thread is not None:
             self._thread.join(timeout=1)
             self._thread = None
+        _flush_audio_tail(self)

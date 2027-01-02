@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useRecords, sessionTitle, sessionDate, fmtDuration } from '@/hooks/useRecords';
+import { api, useRecords, sessionTitle, sessionDate, fmtDuration } from '@/hooks/useRecords';
 import type { CourseSummary, CourseExam, CourseMock, SessionMeta } from '@/hooks/useRecords';
 import { useTagsStore } from '@/hooks/useTagsStore';
 import { audioUrl, audioDownloadUrl } from '@/hooks/useLibrary';
@@ -121,6 +121,7 @@ export default function CourseDetailPage() {
     setTabState(id);
     setSp((prev) => { const n = new URLSearchParams(prev); n.set('tab', id); return n; }, { replace: true });
   }, [setSp]);
+  const [summaryLanguage, setSummaryLanguage] = useState('en');
   const [summary, setSummary] = useState<CourseSummary | null>(null);
   const [exam, setExam] = useState<CourseExam | null>(null);
   const [mock, setMock] = useState<CourseMock | null>(null);
@@ -179,7 +180,7 @@ export default function CourseDetailPage() {
       try {
         if (t === 'summary' && (summary === null || refresh || aiOnly)) {
           setLoading(true);
-          const r = await records.courseSummary(name, refresh, aiOnly, tag || undefined);
+          const r = await records.courseSummary(name, refresh, aiOnly, tag || undefined, summaryLanguage);
           if (r.error) setErr(r.error); else setSummary(r);
         } else if (t === 'exam' && (exam === null || refresh || aiOnly)) {
           setLoading(true);
@@ -196,7 +197,7 @@ export default function CourseDetailPage() {
         setLoading(false);
       }
     },
-    [name, tag, summary, exam, mock, records]
+    [name, tag, summary, exam, mock, records, summaryLanguage]
   );
 
   useEffect(() => { void loadTab(tab); /* eslint-disable-next-line */ }, [tab, name, tag]);
@@ -302,6 +303,20 @@ export default function CourseDetailPage() {
         )}
 
         {/* ===== Course summary ===== */}
+        {tab === 'summary' && (
+          <div className="space-y-3 mb-4">
+            <label className="block text-sm">
+              Summary heading
+              <select className="ml-2 border rounded px-2 py-1" value={summaryLanguage}
+                onChange={(event) => setSummaryLanguage(event.target.value)}>
+                <option value="en">English</option>
+                <option value="hi">Hindi</option>
+                <option value="mr">Marathi</option>
+              </select>
+            </label>
+            <AskCourse key={tag || name} scope={tag ? { tag } : { name }} />
+          </div>
+        )}
         {tab === 'summary' && summary?.no_transcript && !loading && (
           <p className="text-sm text-foreground-500">Add an authorized lecture transcript to generate a grounded course summary.</p>
         )}
@@ -549,5 +564,88 @@ export default function CourseDetailPage() {
         ))}
       </div>
     </div>
+  );
+}
+
+interface CourseCitation {
+  source_type: string;
+  sid?: string;
+  label?: string;
+  paragraph?: number;
+  line_id: number;
+  ts?: string;
+  text: string;
+}
+
+function AskCourse({ scope }: { scope: { name?: string; tag?: string } }) {
+  const [files, setFiles] = useState<{ id: string; name: string; ext: string }[]>([]);
+  const [fileIds, setFileIds] = useState<string[]>([]);
+  const [question, setQuestion] = useState('');
+  const [result, setResult] = useState<{ answer: string; cites: CourseCitation[] }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function loadFiles() {
+    try {
+      const library = await api<{ files: typeof files }>('/api/class/files');
+      setFiles(library.files.filter((file) => /^(?:\.pdf|\.docx|\.pptx|\.txt|\.md)$/.test(file.ext)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function ask() {
+    setBusy(true);
+    setError('');
+    setResult(undefined);
+    try {
+      setResult(await api<NonNullable<typeof result>>('/api/ask', {
+        method: 'POST', body: JSON.stringify({ ...scope, question: question.trim(), file_ids: fileIds }),
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details className="border border-background-200 rounded-xl p-3 text-sm">
+      <summary className="cursor-pointer font-semibold">Ask about this course</summary>
+      <form className="space-y-3 mt-3" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
+        <label className="block">Question
+          <input className="block w-full border rounded p-2" value={question} maxLength={500}
+            onChange={(event) => setQuestion(event.target.value)} />
+        </label>
+        <button type="button" className="underline" onClick={() => void loadFiles()}>Choose reference files</button>
+        {!!files.length && (
+          <fieldset className="space-y-1 max-h-32 overflow-auto">
+            <legend>Attach up to four files</legend>
+            {files.map((file) => (
+              <label key={file.id} className="block">
+                <input className="mr-2" type="checkbox" checked={fileIds.includes(file.id)}
+                  disabled={fileIds.length === 4 && !fileIds.includes(file.id)}
+                  onChange={(event) => setFileIds(event.target.checked
+                    ? [...fileIds, file.id] : fileIds.filter((id) => id !== file.id))} />
+                {file.name}
+              </label>
+            ))}
+          </fieldset>
+        )}
+        <button className="bg-accent-500 text-white rounded px-3 py-1 disabled:opacity-50"
+          disabled={busy || !question.trim()}>{busy ? 'Searching…' : 'Ask'}</button>
+      </form>
+      {error && <p role="alert" className="mt-2 text-red-600">{error}</p>}
+      {result && <div className="mt-3 space-y-2" aria-live="polite">
+        {result.cites.length ? result.cites.map((cite) => (
+          <blockquote key={`${cite.sid ?? cite.label}-${cite.line_id}-${cite.text}`} className="whitespace-pre-wrap">
+            <span className="font-semibold block">
+              {cite.label || cite.sid || 'Lecture'} {cite.ts || (cite.paragraph ? `· Paragraph ${cite.paragraph}` : '')}
+            </span>
+            {cite.text}
+          </blockquote>
+        )) : <p>{result.answer}</p>}
+      </div>}
+    </details>
   );
 }

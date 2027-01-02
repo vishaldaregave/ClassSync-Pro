@@ -1,4 +1,121 @@
-# Engineering checkpoint — January 1, 2027
+# Engineering checkpoint — January 2, 2027
+
+## ASR reliability sprint — January 2, 2027
+
+- The earlier 24.032-second live failure yielded one interim and no saved
+  final; its short drain is a plausible, unconfirmed cause. One subsequently
+  approved 13.28-second Hindi request produced 11 interim and four final
+  events, one finalization acknowledgement and metadata, but zero saved
+  captions. It ended with close code 1006 while the old status incorrectly
+  reported `closed` without error. That report did not retain final transcript
+  lengths or queue counters, so its four final texts remain unknown. A later
+  protocol-faithful offline replay reproduced a confirmed application defect
+  capable of causing the missing captions: both `ProviderStreamingASR.push()`
+  and `.flush()` constructed `StreamUtterance` without required `gap_before`,
+  raising `TypeError` before shared caption delivery. Both paths now set
+  `gap_before=0.0`; the exact historical request cannot be conclusively
+  attributed without its final text. No retry or additional cloud request was
+  made.
+- Finalization sends `Finalize` then `CloseStream`, drains for up to 10 seconds
+  (12-second caller bound), and records sanitized audio/event/finalization/
+  close diagnostics. Connection setup makes one attempt; failed requests are
+  not automatically retried.
+- Verified the configured `wss://api.in.deepgram.com/v1/listen` India endpoint
+  against Deepgram's regional endpoint reference. The protocol configuration
+  uses Nova-3 multilingual language hints. Account compatibility and whether
+  the historic finals were non-empty still need a controlled live pass.
+- Added audio accounting for browser/native capture, resampling, queue drops,
+  frame tails and VAD retention; browser channel downmixing and actual capture
+  metadata are preserved through the shared path. Deterministic audio tests
+  cover 44.1 kHz conversion, PCM chunk/tail handling and malformed PCM16.
+- Added a Windows fixture generator and verified six checksum-backed 16 kHz
+  fixtures: FLEURS English/Hindi, an English-Hindi splice, seeded 10 dB noise,
+  synthetic technical speech and two sequential synthetic speakers. The
+  network-interruption scenario is a no-retry mock plan. Indian-accented
+  lecture speech still requires an authorized TIE sample; neither synthetic
+  noise nor spliced languages represent a real classroom.
+- On the RTX 3050 6 GB Laptop GPU, one synthetic 14-word English technical
+  fixture replayed through Small / CUDA INT8_FLOAT16: raw and corrected WER
+  7.14%, CER 3.23%, 2/3 expected terms recognized, zero duplicate captions,
+  and zero capture sample loss. A single first partial was 1,155 ms after
+  onset; the final caption was 695 ms after signal end. The sole word error
+  was `cache` → `cash`; this is not an Indian-English accuracy result.
+- Earlier matched Hindi read-speech trials remain the only suitable local
+  model comparison: pooled WER was 54.39% Small, 45.61% Medium and 38.60%
+  Large-v3-Turbo (57 reference words, two clips). Turbo could not be re-run in
+  this environment because its local model snapshot is absent; no model was
+  downloaded. These small read-speech results do not justify a model/VAD
+  default change.
+- Validation after abnormal-close instrumentation: `compileall` passed; full
+  backend suite 121 passed; fixture generator/hash checks passed; desktop and
+  mobile type-checks and production builds passed; `git diff --check` passed.
+  Vite emitted existing config, stale browser-data and large-chunk warnings.
+- Next: complete local regression and do not send more cloud audio without
+  fresh explicit approval. No commits or pushes.
+
+## Deepgram caption delivery P0 follow-up — offline only
+
+- The actual `App`/caption-WebSocket replay with protocol-shaped mock results
+  reproduced the zero-caption failure at shutdown:
+  `StreamUtterance.__init__() missing 1 required positional argument:
+  'gap_before'`. Fixes cover both immediate `push()` finals and `flush()`
+  finals. A known non-empty final now reaches normalization, transcript
+  persistence and the client `line` event once. Replayed interims are not
+  persisted. An injected abnormal `1006` closure marks provider failure but
+  retains and delivers accepted finals.
+- Automatic failover drains pending provider finals before closing Deepgram,
+  then replays the remaining bounded recovery audio at absolute sample offsets.
+  Recovery trimming preserves 512-sample VAD frame boundaries; the tested
+  case replays a 256-sample (16 ms) overlap rather than dropping tail audio.
+  Diagnostics distinguish empty provider finals, normalized-empty drops,
+  persistence failures, queue drops, duplicates, and client-delivery failures.
+- Mocked protocol/lifecycle/failover selectors: 27 passed. Full backend suite:
+  128 passed. `compileall` passed. Desktop and mobile type-checks and fresh
+  production builds passed; Vite emitted existing config, stale Browserslist
+  data and large-chunk warnings. The clean English live fixture plan, one
+  request maximum and estimated $0.00074 usage are in `docs/ASR_EVAL.md`.
+- The old live payload remains unavailable, so this is a confirmed sufficient
+  code defect, not proof it was the only cause in that particular request.
+  At that checkpoint no audio-bearing evaluation had been made; an initial
+  test setup mistakenly patched a duplicate module and made two WebSocket
+  handshakes using the dummy test key. Both received HTTP 401 before audio was
+  sent. The test now patches the runtime provider and passes offline. The key
+  was not configured then; a later turn verified it was available without
+  displaying its value and supplied explicit authorization. No commits or pushes.
+
+## Controlled live Deepgram verification — 2027-01-02 13:55 IST
+
+- Verified the server credential was configured without printing it, the
+  configured India endpoint, and the clean English FLEURS fixture/reference
+  SHA-256. Exactly one live request ran through the complete ClassSync replay,
+  caption WebSocket, persistence and client-delivery path; no retries or
+  additional cloud requests.
+- Submitted and sent 121,024 samples of mono 16 kHz PCM16: 242,048 bytes,
+  7.564 seconds, 237 chunks. The 6.54-second fixture plus 1.024-second tail
+  stayed within the authorized maximum by preserving a final partial capture
+  frame rather than padding to 7.584 seconds. Capture sample loss/overflow:
+  zero.
+- Deepgram emitted 7 interims and 4 finals; 2 finals were non-empty and 2
+  empty. The 11 parsed transcript events were all queued and consumed; no
+  event drops or queue-full reasons. Two stream utterances were normalized,
+  persisted and client-delivered exactly once each. Replay-observed client
+  lines matched the persisted records exactly. Duplicate suppression: zero.
+- Persisted transcript and verified 15-word reference both read: “When you
+  call someone who is thousands of miles away, you are using a satellite.”
+  Raw and post-processed WER/CER were 0.0% (zero edits) on this clean read
+  fixture only. First interim latency was 994.1 ms; signal-end-to-last-caption
+  latency was 990.4 ms.
+- Finalize 1/1 acknowledged, CloseStream 1/1, metadata 1, final state
+  `closed`, close code 1000. Estimated usage at the cited $0.35/hour
+  multilingual list rate: $0.000735, rounded to $0.00074; actual account
+  billing was unavailable.
+- The exact partial tail required a narrowly gated `BrowserCapture` stop path
+  for active Deepgram streams; other capture paths retain 512-sample padding.
+  The updated full backend suite passes: 129 tests; `compileall` and
+  `git diff --check` pass. The earlier desktop/mobile type-checks and builds
+  remain valid (no frontend files changed in this verification). This single
+  clean read fixture does not establish classroom accuracy/readiness. No
+  commits or pushes.
 
 ## Academic quality upgrade — P6/P7 finalized January 2
 
@@ -334,7 +451,207 @@
 - Official Listen, Nova-3 language prompting, diarization, Audio KeepAlive, Your Data and Regional Endpoints references confirm repeatable hints for English, Hindi and Marathi, streaming `diarize_model=latest`, text KeepAlive every three seconds and `mip_opt_out=true`. India DNS resolved. Account access and combined feature compatibility still require an authenticated inference run.
 - Pre-edit copies of the affected files are in `%TEMP%/classsync-deepgram-20270102-115301`. The working tree already contained uncommitted academic and ASR work.
 - Implemented Nova-3 WebSocket audio transport with mono PCM16/16 kHz settings, multilingual hints, endpointing, KeepAlive, `CloseStream` drain, bounded audio/result queues, regional redirect rejection, usage cap, server-only environment credentials, and sanitized errors. Relevant course/topic terms now feed `keyterm`; final word timing, confidence, detected language and provider speaker IDs are retained in transcript provenance.
-- Recording startup now preserves the selected Deepgram backend, requires per-recording cloud authorization plus account third-party consent when applicable, and exposes the online choice and authorization control on desktop/mobile. Local Whisper remains the default and Deepgram remains administrator-disabled in the sample config.
-- Verification on January 2: `python -m pytest backend/tests -q` — 105 passed; desktop and mobile production builds passed. Seven focused provider tests cover authorization/configuration, Nova-3 multilingual parameters, event classes/metadata, duplicate final suppression, and audio limits. No network inference was attempted; the API account's billing and integrated feature compatibility are unverified.
-- This is not full Deepgram acceptance: automatic mode and live cloud-to-local failover/recovery are not implemented; current online disconnects surface an error and can leave an audio gap. Cloud speaker IDs and word timings are stored as provenance but are not yet mapped to the UI's editable speaker identities or rendered as word-level captions. No natural code-switch, WER, latency, cost or physical-device comparison exists.
-- Next action: implement bounded automatic-mode local recovery without resending audio, then—only with explicit approval for billable usage—run synthetic-audio cloud smoke tests and document measured provider acceptance. Keep cloud disabled until that acceptance is complete.
+- Recording startup supports Automatic, Cloud and Offline modes. Automatic prefers Deepgram Nova-3 only when the per-recording authorization, account third-party consent, server enablement, key and regional policy all permit it; otherwise it selects Faster-Whisper locally with a visible reason. Cloud mode refuses to start without the same consent gates.
+- Automatic mode preloads Faster-Whisper while Deepgram streams. On provider failure, a 12-second default (configurable 1–30 seconds) audio-frame buffer is replayed into the local VAD with an absolute sample offset; buffer overrun is reported, and finalized cloud audio is excluded from replay. The local transcript pipeline remains shared. Recovery makes one delayed Deepgram connection probe and switches back only while the local segmenter is at silence and the local ASR queue is drained; a failed probe leaves the session local.
+- Desktop/mobile show the active engine, mode, connection health and fallback/recovery notices. `ASR_MODE=auto` is the default; `ASR_BACKEND=whisper` identifies the local fallback. The sample config keeps Deepgram disabled until the administrator enables and configures it.
+- Mocked failover tests cover consent/mode resolution, bounded ordered replay, overflow offsets, absolute transcript/word timing, and recovery only after a healthy connection at a safe boundary. After explicit approval, one single-pass FLEURS Hindi replay sent 24.032 seconds to Deepgram under the 300-second cap; it returned one interim partial, no final captions, and ended with a sanitized connection-interrupted error. This is an incomplete/failed live smoke run, not evidence of Deepgram recognition accuracy.
+- Verification: `python -m pytest backend/tests -q` — 113 passed; desktop type-check and desktop/mobile production builds pass. The mobile TypeScript project check reports pre-existing invalid literal `\n` characters in the untouched `mobile/src/pages/home/components/GlossaryModal.tsx` (lines 69 and 72); it does not block the Vite production build.
+- Cloud speaker IDs and word timings remain provenance and are not mapped to the editable speaker identities or rendered as word-level captions. Technical-term accuracy, diarization, live failover loss/duplicate rates, stable utilization and account-specific billing remain unmeasured; any additional cloud run needs fresh approval because the authorized one-pass smoke run produced no final result.
+
+## Classroom intelligence and ASR optimization — 2027-01-02 14:02 IST
+
+- Audited fixture provenance. FLEURS remains licensed read-speech; the builder's
+  code-switch splice, SAPI lecture/speaker clips and seeded white noise are
+  synthetic controls. Legacy `eval/audio/clip_*.wav` are generated tones with
+  no verified provenance and remain excluded. No consented Indian-English
+  technical lecture, natural bilingual conversation, classroom ambience,
+  teacher/student interaction, labeled diarization, or 5–10 minute lecture is
+  available. `docs/ASR_EVAL.md` now includes fixture requirements, a recording
+  outline, annotation schema, consent boundaries, and a one-request live plan.
+- Added `eval/bench_vad.py` for reproducible, offline comparison of seven
+  supported VAD profiles against manually labeled 16 kHz speech intervals.
+  It reports 10 ms precision/recall, false activations, uncovered speech,
+  onset/end clipping, onset latency, rejects, forced splits and RTF. Its
+  profile logic and scoring have regression coverage. The evaluator was not
+  run on classroom audio because no suitable annotations exist; current VAD
+  defaults were deliberately not retuned.
+- Runtime audit: final-only captions flow through terminology correction,
+  highlighting and persistence; desktop/mobile highlight metadata types now
+  match. Course keyterms and `language=multi` hints (`en`, `hi`, `mr`) remain
+  configured. Official Nova-3 documentation confirms multilingual Hindi/
+  Marathi support and mid-conversation switching; that is not translation.
+  No new multilingual or classroom accuracy metrics were produced.
+- Local ERes2NetV2 identification remains disabled by default and is gated
+  by voiceprint consent at recording start. Closed a manual enrollment gap:
+  `/api/voiceprints` now rejects enrollment without active consent, with a
+  regression test for both denied and consented enrollment. Important
+  limitation: the existing cross-account dedup registry stores shared
+  embeddings without per-account contribution records; reliable per-account
+  biometric erasure/revocation from that registry and use of Deepgram word
+  diarization to split captions remain unresolved. Default role labels and
+  low-confidence/short-segment speaker attribution are not validated on real
+  multi-speaker audio.
+- Ollama remains the default local study-material provider; study generation
+  and evidence-grounding code was unchanged.
+- Live caption labels now display `Unknown speaker` when local identification
+  is disabled or attribution confidence is zero, unless a manual speaker name
+  exists. Identified and enrolled labels remain available; focused coverage
+  includes disabled, uncertain, manually named and identified cases.
+- Verification: full backend suite **136 passed**; backend/eval `compileall`
+  passed; desktop and mobile type-checks and production builds passed;
+  `git diff --check` passed. Vite reported existing config, stale Browserslist
+  and large-chunk warnings. No live Deepgram request was made. A future live
+  pass remains approval-gated at one request and at most 300 seconds total
+  audio (estimated maximum $0.0292 at the cited $0.35/hour rate). No commits
+  or pushes.
+
+## Technical intelligence optimization — 2027-01-02 14:17 IST
+
+- Uploaded class-file indexes now retain deterministic, bounded keyterms.
+  At recording start, only the current account's indexed documents whose
+  filename/topic matches the selected course or subject are considered;
+  stored syllabus text is also extracted by exact course/title/subject name.
+  These terms are prioritized in Deepgram keyterms and final-caption
+  highlighting, but do not trigger local transcript rewrites. Course glossary
+  entries accept comma/newline-delimited phrases; the existing space-separated
+  format remains compatible.
+- Local correction recognizes configured all-caps acronyms spoken as a
+  separated letter sequence and limits generic phrase fuzziness to a unique
+  one-edit match. The existing raw ASR segment remains saved separately from
+  corrected caption text. A deterministic four-case correction fixture
+  measured exact expected-term presence at **0/4 raw and 4/4 corrected**;
+  this is not an ASR or natural-speech accuracy result.
+- Mobile saved transcript history now renders its persisted highlight spans,
+  matching desktop history and the existing live views. Final-only highlight
+  generation, bounded non-overlapping spans, and transcript persistence remain
+  unchanged. Sentence emission now splits on spaced English periods without
+  breaking decimal numbers or common abbreviations. Topic-transition accuracy
+  and highlight relevance remain unmeasured on annotated classroom audio.
+- Multilingual recognition remains distinct from subtitle translation:
+  Nova-3 multilingual hints recognize English/Hindi/Marathi; target-language
+  subtitles use the separate translation pipeline. No multilingual accuracy
+  claim or live provider request was made. Study generation was unchanged.
+- Verification: backend suite, compilation, desktop/mobile type-checks and
+  production builds completed: **144 backend tests passed**;
+  `compileall backend eval`, both type-checks, both production builds, and
+  `git diff --check` passed. Vite emitted existing config, Browserslist and
+  large-chunk warnings. No cloud request, commit, or push.
+
+### Phase 06 - Canonical multilingual ASR
+
+- Added `shared/asr_languages.json` as the single selection/provider mapping
+  consumed by backend, desktop, and mobile. Canonical profiles are English
+  (India) (`en-IN`), Hindi (`hi`), Marathi (`mr`), and mixed (`mixed`).
+  "Follow translation source" resolves explicitly to one of those profiles;
+  unsupported speech or source-language choices now return a clear start
+  error. Legacy `en` and `classroom` selections remain accepted as aliases.
+- Deepgram mappings are `en-IN`, `hi`, `mr`, and Nova-3 `language=multi` with
+  `en`, `hi`, and `mr` hints for mixed mode. Hints bias language detection but
+  do not restrict Nova-3 from transcribing another supported language it hears.
+  Multilingual endpointing defaults to 100 ms while monolingual endpointing
+  remains 450 ms; both are separately configurable. Nova-3 multilingual
+  keyterms remain repeated query parameters.
+- Faster-Whisper maps English India to `en`, accepts the Hindi/Marathi codes,
+  and detects one supported language per VAD chunk for mixed mode. This is not
+  equivalent to Nova-3 mid-utterance code-switch recognition. An English-only
+  model or a chunk with no supported detected candidate can still rely on
+  Whisper's per-chunk auto-detection behavior; no comparative accuracy claim
+  was made.
+- The installed Faster-Whisper 1.2.1 API was inspected and supports the
+  `hotwords` string argument. Course-matched glossary/material phrases now
+  join local Whisper hints (deduplicated, at most 32 phrases/768 characters).
+  Material-derived terms still do not become automatic correction rules.
+  Vocabulary extraction and course matching now retain Indic letters and
+  combining marks alongside Latin/Han text without normalization.
+- Automatic selection, cloud-to-local fallback, and Deepgram recovery reuse
+  the same canonical language. Existing caption timestamps/order, consent
+  gates, speaker handling, transcript correction, and study-material pipeline
+  remain on their existing paths.
+- Verification: **168 backend tests passed**; backend/evaluation compilation,
+  desktop/mobile type-checks and production builds passed. The builds retain
+  existing Vite, Browserslist, and chunk-size warnings. No live Deepgram
+  request, dependency install, model download, commit, or push occurred.
+
+## Phase 07 - Subtitle translation — January 2, 2027
+
+- Added `shared/translation_languages.json`, consumed by desktop, mobile, and
+  backend translation validation. English (`en`), Hindi (`hi`), and Marathi
+  (`mr`) are the only implemented translation languages; mixed `auto` is a
+  source hint only. Legacy unsupported desktop preferences migrate to the
+  shared defaults, and unavailable choices are disabled. The catalog's
+  `validated` flag denotes API/UI support, not measured translation quality.
+- Captions use a loopback-only Ollama adapter with strict translated versus
+  already-target handling, zero retries, and a bounded timeout. Finalized
+  original captions are emitted immediately; local translation runs in a
+  bounded per-recording queue and is persisted separately before delivery.
+  Stop drains for a configured bound and marks unfinished work cancelled.
+  Saved translation/status restore and owner-scoped retry are implemented;
+  retry requests are deduplicated and globally concurrency-capped.
+- Desktop and mobile now provide original, translation, and bilingual views,
+  saved translation restoration, retry status, and an experimental-quality
+  notice. The standalone Meeting Translator UI now requires sign-in and an
+  unchecked per-session authorization; backend Gummy transmission additionally
+  requires account third-party consent and rechecks it before every frame.
+- Ran the actual strict adapter once per each of ten deterministic fixtures
+  against each installed model, isolated one model at a time. Qwen 2.5 3B
+  produced nine distinct outputs and correctly marked one already-target
+  caption, but manually observed serious technical-term, equation, and
+  negation errors (10.282 s first call, 43.694 s for the suite). Qwen 2.5 7B
+  produced eight distinct outputs and failed two cases, with remaining
+  technical-term errors (20.854 s first call, 91.378 s total). Qwen3 4B had
+  zero accepted responses across ten fixtures (24.271 s to first rejected
+  response, 178.819 s total). These fixtures are not independently
+  human-reviewed; no WER/CER or aggregate semantic score is claimed.
+- Models ran CPU-only (`size_vram=0`); sampled available RAM fell 7.57→5.48
+  GiB for 3B, 7.59→4.15 GiB for Qwen3 4B, and 7.45→2.49 GiB for 7B. The
+  backend was not active during the benchmark, so concurrent ClassSync
+  contention was not measured. The 7B memory margin is unsuitable without a
+  separate contention test. All loaded models were unloaded after evaluation.
+- Added 11 focused backend tests for catalog parity/validation, local-only
+  behavior and timeout, queue order/deduplication/backpressure/drain,
+  persistence failure, saved restoration, retry idempotence/status, session
+  isolation, and Meeting Translator authentication/consent/revocation.
+- Verification: **179 backend tests passed**; `compileall backend eval`,
+  desktop/mobile type-checks, desktop/mobile production builds, and
+  `git diff --check` passed. Builds emitted existing Vite config,
+  Browserslist, and large-chunk warnings. No live Deepgram or Gummy requests,
+  model downloads, dependency installs, commits, or pushes occurred.
+
+### Phase 07 acceptance limitations
+
+Subtitle translation remains experimental, not quality-validated. English to
+Hindi engineering output and acronyms/equations/negation require an
+independently reviewed, consented fixture set before general use. Qwen3 4B
+needs adapter compatibility work; Qwen 2.5 7B needs a concurrent-service
+resource test and did not resolve all terminology errors. Study-material
+generation was not changed; original saved captions remain its grounded
+source. No live cloud request was made.
+
+## Phase 08 - Multilingual study intelligence
+
+- Study input uses original lecture captions. Indic-aware sentence boundaries
+  preserve danda and double danda, combining marks, decimal points, and
+  inline code. Multilingual stopwords and search-only technical aliases
+  improve evidence retrieval while keeping citation text and timestamps
+  exact.
+- Local Qwen 2.5 3B selects numbered summary excerpts. The server constructs
+  the summary from exact quotations and validates the English, Hindi, or
+  Marathi heading language. Study cards and quizzes use source-based cloze
+  questions, extractive answers, and cited explanations. Quiz validation
+  rejects duplicate options and supports deterministic numeric distractors.
+- The course tutor searches owned lectures, selected PDF/DOCX/PPTX files and
+  the stored syllabus. Document and syllabus excerpts carry source labels
+  and paragraph references. Supplemental topics guide summary selection
+  without becoming attributed lecture statements.
+- Four local fixtures produced 12/12 accepted cards, 7/12 accepted quiz
+  items, eight exact summary citations, and four exact tutor answers.
+  Quiz latency ranged from 18.915 to 31.884 seconds. Results, resource
+  measurements and limits are in [STUDY_MULTILINGUAL_EVAL.md](STUDY_MULTILINGUAL_EVAL.md).
+- Verification passed with 185 backend tests, backend and evaluation
+  compilation, desktop and mobile type-checks, both mounted production
+  builds, and Git whitespace validation. Browser smoke tests exercised
+  saved materials and regeneration on both builds. Existing Vite, browser
+  data and chunk-size warnings remain.
+- Deepgram Nova-3 and Faster-Whisper remain the ASR providers. Qwen 2.5 3B
+  remains the study baseline. Phase 07B remains deferred with its isolated
+  environment preserved.

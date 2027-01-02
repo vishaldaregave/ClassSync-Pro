@@ -73,7 +73,7 @@ export default function ImportModal({ isOpen, onClose, onConfirm }: ImportModalP
       const page = await pdf.getPage(i);
       const content = await page.getTextContent();
       const text = content.items
-        .map((item: { str?: string }) => (item as { str: string }).str || '')
+        .map((item) => ('str' in item ? item.str : ''))
         .join(' ');
       pages.push(text);
     }

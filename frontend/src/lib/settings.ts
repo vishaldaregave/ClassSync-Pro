@@ -2,22 +2,18 @@
  * App settings. Tied to the account and stored on the server (/api/settings); localStorage is only a local cache.
  */
 import { SERVICE_ORIGIN, getToken } from '@/hooks/useLiveCaption';
-import type { TransLang } from '@/lib/translateLangs';
+import {
+  DEFAULT_TRANSLATION_SOURCE,
+  DEFAULT_TRANSLATION_TARGET,
+  TRANS_SOURCE_LANGS,
+  TRANS_TARGET_LANGS,
+  type TransLang,
+} from '@/lib/translateLangs';
 
 export type ASRModelType =
+  | 'auto'
   | 'whisper'
-  | 'indicconformer'
-  | 'sarvam'
-  | 'bhashini'
-  | 'zipformer'
-  | 'sensevoice'
-  | 'deepgram'
-  | 'aliyun'
-  | 'stream'
-  | 'paraformer'
-  | 'shanghainese'
-  | 'aliyun_wu'
-  | 'aliyun_multi';
+  | 'deepgram';
 
 export interface AppSettings {
   aiCorrect: boolean;                                  // AI real-time correction on by default
@@ -41,7 +37,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   smartSeg: true,
   translateFrom: 'en',
   translateTo: 'en',
-  model: 'whisper',
+  model: 'auto',
   sensitivity: 'high',
   device: 'auto',
   toWord: false,
@@ -55,6 +51,16 @@ export const DEFAULT_SETTINGS: AppSettings = {
 
 const KEY = 'lc_settings_v1';
 
+function migrateTranslationSettings(settings: AppSettings): AppSettings {
+  if (!TRANS_SOURCE_LANGS.some((language) => language.code === settings.translateFrom && language.validated)) {
+    settings.translateFrom = DEFAULT_TRANSLATION_SOURCE;
+  }
+  if (!TRANS_TARGET_LANGS.some((language) => language.code === settings.translateTo && language.validated)) {
+    settings.translateTo = DEFAULT_TRANSLATION_TARGET;
+  }
+  return settings;
+}
+
 export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(KEY);
@@ -62,10 +68,16 @@ export function loadSettings(): AppSettings {
     const s = JSON.parse(raw) as Partial<AppSettings>;
     const merged = { ...DEFAULT_SETTINGS, ...s };
     // Legacy models or uninstalled local models fallback to whisper
-    if (!merged.model || ['aliyun', 'paraformer', 'shanghainese', 'aliyun_wu', 'aliyun_multi', 'sensevoice', 'indicconformer'].includes(merged.model)) {
+    if (!merged.model || !['auto', 'whisper', 'deepgram'].includes(merged.model)) {
       merged.model = 'whisper';
     }
-    return merged;
+    const migrated = migrateTranslationSettings(merged);
+    if (migrated.translateFrom !== s.translateFrom || migrated.translateTo !== s.translateTo) {
+      try {
+        localStorage.setItem(KEY, JSON.stringify(migrated));
+      } catch {}
+    }
+    return migrated;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -110,9 +122,10 @@ export async function syncSettings(): Promise<AppSettings> {
     const local = loadSettings();
     // Server wins if set, but local defaults fill gaps
     const merged: AppSettings = { ...local, ...remote };
-    if (!merged.model || ['aliyun', 'paraformer', 'shanghainese', 'aliyun_wu', 'aliyun_multi', 'sensevoice', 'indicconformer'].includes(merged.model)) {
+    if (!merged.model || !['auto', 'whisper', 'deepgram'].includes(merged.model)) {
       merged.model = 'whisper';
     }
+    migrateTranslationSettings(merged);
     try {
       localStorage.setItem(KEY, JSON.stringify(merged));
     } catch {}

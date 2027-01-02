@@ -1,0 +1,342 @@
+[
+  {
+    "id": "english_to_hindi_engineering",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "The gradient of the loss function is calculated using backpropagation.",
+    "reference": "हानि फलन का ग्रेडिएंट बैकप्रोपेगेशन का उपयोग करके गणना किया जाता है.",
+    "checks": ["gradient", "loss function", "backpropagation"],
+    "case_class": "english_to_hindi_engineering",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "english_to_marathi_engineering",
+    "source_lang": "en",
+    "target_lang": "mr",
+    "text": "The database index reduces the number of disk reads during a query.",
+    "reference": "डेटाबेस इंडेक्स क्वेरीदरम्यान डिस्क रीड्सची संख्या कमी करतो.",
+    "checks": ["database index", "disk reads", "query"],
+    "case_class": "english_to_marathi_engineering",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "hindi_to_english",
+    "source_lang": "hi",
+    "target_lang": "en",
+    "text": "किसी भी डेटा को बदलने से पहले उसकी एक बैकअप कॉपी बनाइए।",
+    "reference": "Create a backup copy of any data before changing it.",
+    "checks": ["backup", "before changing"],
+    "case_class": "hindi_to_english",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "marathi_to_english",
+    "source_lang": "mr",
+    "target_lang": "en",
+    "text": "विद्युत परिपथात प्रतिरोध वाढल्यास, समान व्होल्टेजसाठी विद्युत प्रवाह कमी होतो.",
+    "reference": "In an electric circuit, if resistance increases, the current decreases for the same voltage.",
+    "checks": ["resistance", "current", "same voltage"],
+    "case_class": "marathi_to_english",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "hinglish_to_hindi",
+    "source_lang": "auto",
+    "target_lang": "hi",
+    "text": "आज class में हमने backpropagation का gradient step समझा.",
+    "reference": "आज कक्षा में हमने बैकप्रोपेगेशन का ग्रेडिएंट चरण समझा.",
+    "checks": ["backpropagation", "gradient"],
+    "case_class": "mixed_hindi_english",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "marathi_english_code_switch",
+    "source_lang": "auto",
+    "target_lang": "en",
+    "text": "आजच्या lecture मध्ये आपण cache invalidation आणि memory consistency पाहणार आहोत.",
+    "reference": "In today's lecture, we will look at cache invalidation and memory consistency.",
+    "checks": ["cache invalidation", "memory consistency"],
+    "case_class": "mixed_marathi_english",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "mathematical_expression",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "For x = 3, y = 2x + 1, so y = 7.",
+    "reference": "x = 3 के लिए, y = 2x + 1, इसलिए y = 7.",
+    "checks": ["x = 3", "y = 2x + 1", "y = 7"],
+    "case_class": "english_to_hindi_equation",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "acronym_and_proper_noun",
+    "source_lang": "en",
+    "target_lang": "mr",
+    "text": "The CPU executes the RISC-V instruction after the cache lookup.",
+    "reference": "कॅशे लुकअपनंतर CPU RISC-V सूचना कार्यान्वित करतो.",
+    "checks": ["CPU", "RISC-V", "cache"],
+    "case_class": "english_to_marathi_acronym",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "negation_and_numbers",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "Do not divide by zero; the measured voltage is 5.0 volts, not 50 volts.",
+    "reference": "शून्य से भाग न दें; मापा गया वोल्टेज 5.0 वोल्ट है, 50 वोल्ट नहीं.",
+    "checks": ["not", "5.0", "50"],
+    "case_class": "english_to_hindi_negation_numbers",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "already_target_language",
+    "source_lang": "auto",
+    "target_lang": "hi",
+    "text": "यह मान शून्य है।",
+    "reference": "यह मान शून्य है।",
+    "checks": ["already_target"],
+    "case_class": "already_target",
+    "reference_status": "draft_unreviewed",
+    "reused_from": "eval/translation_fixtures.json"
+  },
+  {
+    "id": "english_to_hindi_convolution",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "In a convolutional neural network, the kernel slides across the input tensor and computes a weighted sum at each position.",
+    "reference": "कन्वोल्यूशनल न्यूरल नेटवर्क में, कर्नेल इनपुट टेंसर पर सरकता है और प्रत्येक स्थान पर भारित योग की गणना करता है।",
+    "checks": ["convolutional neural network", "kernel", "input tensor", "weighted sum"],
+    "case_class": "english_to_hindi_multiword_terms",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "english_to_hindi_loop_bytes",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "The loop executes 12 iterations, and the array contains 48 bytes.",
+    "reference": "लूप 12 बार चलता है, और ऐरे में 48 बाइट होते हैं।",
+    "checks": ["12", "iterations", "48 bytes"],
+    "case_class": "english_to_hindi_numbers_units",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "english_to_hindi_cache_negation",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "Do not update the cache before the transaction commits.",
+    "reference": "लेन-देन के कमिट होने से पहले कैश को अपडेट न करें।",
+    "checks": ["Do not", "before", "transaction", "commits"],
+    "case_class": "english_to_hindi_negation",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "english_to_hindi_ohms_law",
+    "source_lang": "en",
+    "target_lang": "hi",
+    "text": "If the measured current is 2.4 mA and the resistance is 5 kΩ, then Ohm's law gives a voltage of 12 V; the sensor reports the average only after discarding the first sample.",
+    "reference": "यदि मापी गई धारा 2.4 mA है और प्रतिरोध 5 kΩ है, तो ओम के नियम से वोल्टेज 12 V मिलता है; सेंसर पहली रीडिंग हटाने के बाद ही औसत दर्ज करता है।",
+    "checks": ["2.4 mA", "5 kΩ", "12 V", "Ohm's law", "only after"],
+    "case_class": "english_to_hindi_long_equation_units",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "english_to_marathi_mutex",
+    "source_lang": "en",
+    "target_lang": "mr",
+    "text": "A mutex prevents two threads from modifying the shared queue at the same time.",
+    "reference": "म्युटेक्स दोन थ्रेडना शेअर्ड क्यूमध्ये एकाच वेळी बदल करण्यापासून प्रतिबंधित करतो.",
+    "checks": ["mutex", "two threads", "shared queue", "same time"],
+    "case_class": "english_to_marathi_concurrency",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "english_to_marathi_sampling",
+    "source_lang": "en",
+    "target_lang": "mr",
+    "text": "For n = 64, the sampling rate is 8 kHz and each sample uses 16 bits.",
+    "reference": "n = 64 असल्यास, सॅम्पलिंग रेट 8 kHz असतो आणि प्रत्येक सॅम्पलसाठी 16 बिट वापरले जातात.",
+    "checks": ["n = 64", "8 kHz", "16 bits"],
+    "case_class": "english_to_marathi_equation_units",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "english_to_marathi_deleted_cache_negation",
+    "source_lang": "en",
+    "target_lang": "mr",
+    "text": "The API must not return the cached value when the record has been deleted.",
+    "reference": "रेकॉर्ड हटवला असल्यास, API ने कॅश केलेली किंमत परत करू नये.",
+    "checks": ["must not", "cached value", "deleted"],
+    "case_class": "english_to_marathi_negation",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "english_to_marathi_backpropagation",
+    "source_lang": "en",
+    "target_lang": "mr",
+    "text": "During backpropagation, the optimizer updates each weight using the batch gradient and a learning rate of η = 0.01; with a batch size of 32, these updates are combined to reduce the model loss.",
+    "reference": "बॅकप्रोपॅगेशनदरम्यान, ऑप्टिमायझर बॅच ग्रेडियंट आणि η = 0.01 या लर्निंग रेटचा वापर करून प्रत्येक वजन अपडेट करतो; बॅचचा आकार 32 असताना, मॉडेलचे नुकसान कमी करण्यासाठी हे अपडेट्स एकत्र केले जातात.",
+    "checks": ["backpropagation", "η = 0.01", "batch size of 32", "reduce the model loss"],
+    "case_class": "english_to_marathi_long_technical",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "hindi_to_english_bfs",
+    "source_lang": "hi",
+    "target_lang": "en",
+    "text": "ग्राफ़ एल्गोरिदम में, BFS कतार का उपयोग करके स्तर-दर-स्तर नोड्स का अन्वेषण करता है।",
+    "reference": "In graph algorithms, BFS explores nodes level by level using a queue.",
+    "checks": ["BFS", "level by level", "queue"],
+    "case_class": "hindi_to_english_graphs",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "hindi_to_english_temperature",
+    "source_lang": "hi",
+    "target_lang": "en",
+    "text": "जब तापमान 25 °C से ऊपर जाता है, तो सेंसर हर 500 ms में डेटा भेजता है।",
+    "reference": "When the temperature rises above 25 °C, the sensor sends data every 500 ms.",
+    "checks": ["above", "25 °C", "500 ms"],
+    "case_class": "hindi_to_english_numbers_units",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "hindi_to_english_crc_negation",
+    "source_lang": "hi",
+    "target_lang": "en",
+    "text": "इस परीक्षण में, यदि CRC विफल होता है, तो पैकेट को स्वीकार न करें।",
+    "reference": "In this test, do not accept the packet if the CRC fails.",
+    "checks": ["CRC", "do not accept", "fails"],
+    "case_class": "hindi_to_english_negation",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "hindi_to_english_transaction_isolation",
+    "source_lang": "hi",
+    "target_lang": "en",
+    "text": "जब डेटाबेस में concurrent writes हो रहे हों, तो transaction isolation प्रत्येक transaction को केवल अनुमत data changes देखने देता है; यदि lock timeout 2 seconds में समाप्त हो जाए, तो service को transaction rollback करके error दर्ज करनी चाहिए।",
+    "reference": "When concurrent writes are happening in the database, transaction isolation allows each transaction to see only the permitted data changes; if the lock timeout expires after 2 seconds, the service should roll back the transaction and record an error.",
+    "checks": ["concurrent writes", "only", "2 seconds", "roll back", "record an error"],
+    "case_class": "hindi_to_english_long_technical",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "marathi_to_english_hash_table",
+    "source_lang": "mr",
+    "target_lang": "en",
+    "text": "हॅश टेबलमध्ये, कीचे हॅश फंक्शनद्वारे इंडेक्समध्ये रूपांतर केले जाते आणि त्या स्थानावरील बकेटमध्ये नोंद शोधली जाते.",
+    "reference": "In a hash table, the key is converted to an index by a hash function, and the entry is searched for in the bucket at that location.",
+    "checks": ["hash table", "key", "hash function", "index", "bucket"],
+    "case_class": "marathi_to_english_data_structures",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "marathi_to_english_battery_units",
+    "source_lang": "mr",
+    "target_lang": "en",
+    "text": "बॅटरीचे नाममात्र व्होल्टेज 3.7 V आहे; 2 A भाराखाली ते 3.4 V पर्यंत घसरते.",
+    "reference": "The battery's nominal voltage is 3.7 V; under a 2 A load, it drops to 3.4 V.",
+    "checks": ["3.7 V", "2 A", "3.4 V", "drops"],
+    "case_class": "marathi_to_english_numbers_units",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "marathi_to_english_checksum_negation",
+    "source_lang": "mr",
+    "target_lang": "en",
+    "text": "जर checksum जुळत नसेल, तर फाइल वैध मानू नका.",
+    "reference": "If the checksum does not match, do not treat the file as valid.",
+    "checks": ["checksum", "does not match", "do not", "valid"],
+    "case_class": "marathi_to_english_negation",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "marathi_to_english_gradient_descent",
+    "source_lang": "mr",
+    "target_lang": "en",
+    "text": "ग्रेडियंट डिसेंटमध्ये, प्रत्येक iteration मध्ये learning rate स्थिर ठेवा; gradient चे चिन्ह बदलले तरी वजन उलट दिशेने अपडेट होऊ नये, जोपर्यंत validation loss सलग तीन epochs वाढत नाही.",
+    "reference": "In gradient descent, keep the learning rate constant at every iteration; even if the gradient's sign changes, the weight must not be updated in the opposite direction unless the validation loss increases for three consecutive epochs.",
+    "checks": ["gradient descent", "keep constant", "must not", "unless", "three consecutive epochs"],
+    "case_class": "marathi_to_english_long_negation",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "mixed_hinglish_to_english",
+    "source_lang": "auto",
+    "target_lang": "en",
+    "text": "इस function में पहले input validate करो, फिर cache में key check करके result return करो.",
+    "reference": "In this function, validate the input first, then check the key in the cache and return the result.",
+    "checks": ["validate the input first", "key", "cache", "return the result"],
+    "case_class": "mixed_hindi_english",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "mixed_hinglish_to_hindi_retry_negation",
+    "source_lang": "auto",
+    "target_lang": "hi",
+    "text": "server timeout के बाद भी retry मत करो; request ID को logs में सुरक्षित रखो.",
+    "reference": "सर्वर टाइमआउट के बाद भी पुनः प्रयास न करें; अनुरोध ID को लॉग में सुरक्षित रखें।",
+    "checks": ["timeout", "मत करो", "request ID", "logs"],
+    "case_class": "mixed_hindi_english",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "mixed_hindi_english_equation",
+    "source_lang": "auto",
+    "target_lang": "en",
+    "text": "जब x = 4 हो, तो function f(x) का output 2x + 1 यानी 9 होता है.",
+    "reference": "When x = 4, the output of the function f(x) is 2x + 1, which is 9.",
+    "checks": ["x = 4", "f(x)", "2x + 1", "9"],
+    "case_class": "mixed_hindi_english",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "mixed_marathi_to_english_matrix",
+    "source_lang": "auto",
+    "target_lang": "en",
+    "text": "या method मध्ये matrix A ला vector x ने multiply करून output shape verify करा.",
+    "reference": "In this method, multiply matrix A by vector x and verify the output shape.",
+    "checks": ["matrix A", "vector x", "multiply", "output shape"],
+    "case_class": "mixed_marathi_english",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "mixed_marathi_to_marathi_rms_negation",
+    "source_lang": "auto",
+    "target_lang": "mr",
+    "text": "पहिल्या 3 samples discard करू नका; त्यांची RMS value 0.25 V नोंदवा.",
+    "reference": "पहिले 3 नमुने वगळू नका; त्यांचे RMS मूल्य 0.25 V नोंदवा.",
+    "checks": ["3 samples", "discard करू नका", "RMS", "0.25 V"],
+    "case_class": "mixed_marathi_english",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "mixed_marathi_to_english_latency",
+    "source_lang": "auto",
+    "target_lang": "en",
+    "text": "या API मध्ये timeout 250 ms पेक्षा कमी ठेवा, पण request पूर्ण होण्यापूर्वी response cache करू नका.",
+    "reference": "In this API, keep the timeout below 250 ms, but do not cache the response before the request is complete.",
+    "checks": ["below 250 ms", "but", "do not cache", "before the request is complete"],
+    "case_class": "mixed_marathi_english",
+    "reference_status": "draft_unreviewed"
+  },
+  {
+    "id": "mixed_marathi_to_marathi_long_explanation",
+    "source_lang": "auto",
+    "target_lang": "mr",
+    "text": "या circuit मध्ये sensor दर 100 ms ने sample घेतो; calibration पूर्ण होईपर्यंत output publish करू नका, आणि प्रत्येक sample सोबत timestamp व voltage value जतन करा.",
+    "reference": "या परिपथात सेन्सर दर 100 ms ने नमुना घेतो; कॅलिब्रेशन पूर्ण होईपर्यंत आउटपुट प्रकाशित करू नका, आणि प्रत्येक नमुन्यासोबत टाइमस्टॅम्प व व्होल्टेजचे मूल्य जतन करा.",
+    "checks": ["100 ms", "until calibration is complete", "do not publish", "timestamp", "voltage value"],
+    "case_class": "mixed_marathi_english_long_technical",
+    "reference_status": "draft_unreviewed"
+  }
+]

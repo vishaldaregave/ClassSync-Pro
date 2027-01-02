@@ -37,6 +37,8 @@ export interface CaptionLine {
   new_para: boolean;
   aiFixed?: boolean;
   translation?: string;
+  translation_status?: 'pending' | 'ready' | 'failed' | 'unavailable' | 'cancelled' | 'not_needed';
+  translation_error?: string;
 }
 
 export interface SpeakerStat {
@@ -55,8 +57,12 @@ export interface LiveStatus {
   speakers: SpeakerStat[];
   dir?: string;
   active_provider?: string;
+  asr_mode?: string;
+  connection_health?: string;
   provider_state?: string | null;
   provider_error?: string;
+  fallback_status?: string;
+  fallback_notice?: string;
 }
 
 export interface AiSummary {
@@ -71,7 +77,7 @@ export interface AiSummary {
 export interface StartOptions {
   title?: string | null;
   sensitivity?: 'std' | 'high' | 'max';
-  model?: 'whisper' | 'indicconformer' | 'sensevoice' | 'paraformer' | 'stream' | 'aliyun' | 'aliyun_wu' | 'aliyun_multi' | 'deepgram';
+  model?: 'auto' | 'whisper' | 'indicconformer' | 'sensevoice' | 'paraformer' | 'stream' | 'aliyun' | 'aliyun_wu' | 'aliyun_multi' | 'deepgram';
   cloudAuthorized?: boolean;
   aiCorrect?: boolean;
   smartSeg?: boolean;
@@ -109,16 +115,18 @@ function softClip(x){ const a=Math.abs(x); if(a<=0.7) return x; return Math.sign
 class DsCapture extends AudioWorkletProcessor {
   constructor(o){ super(); const p=(o&&o.processorOptions)||{}; this.ratio=sampleRate/(p.targetSr||16000); this.gain=p.gain||1; this.frac=0; this.buf=[]; }
   process(inputs){
-    const ch = inputs[0] && inputs[0][0];
-    if(!ch) return true;
+    const channels = inputs[0];
+    if(!channels || !channels.length) return true;
+    const length = channels[0].length;
+    const read = (i) => { let sum=0; for(let c=0;c<channels.length;c++) sum+=channels[c][i]||0; return sum/channels.length; };
     let pos=this.frac;
-    for(; pos<ch.length; pos+=this.ratio){
+    for(; pos<length; pos+=this.ratio){
       const i0=Math.floor(pos), f=pos-i0;
-      const nx=(i0+1<ch.length)?ch[i0+1]:ch[i0];
-      const s=softClip((ch[i0]*(1-f)+nx*f)*this.gain);
+      const s0=read(i0), s1=read(i0+1<length?i0+1:i0);
+      const s=softClip((s0*(1-f)+s1*f)*this.gain);
       this.buf.push(s*32767);
     }
-    this.frac=pos-ch.length;                 // carry the fractional read position into the next block
+    this.frac=pos-length;                    // carry the fractional read position into the next block
     if(this.buf.length>=1024){
       const pcm=new Int16Array(this.buf); this.buf.length=0;
       this.port.postMessage(pcm.buffer,[pcm.buffer]);
@@ -160,6 +168,7 @@ function useLiveCaptionState(enabled: boolean) {
   const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aliveRef = useRef(true);
   const micRef = useRef<{ ctx: AudioContext; stream: MediaStream; node: AudioNode } | null>(null);
+  const captureFormatRef = useRef({ sampleRate: TARGET_SR, channels: 1 });
   const recordingRef = useRef(false);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const lastAudioRef = useRef(0);
@@ -216,6 +225,11 @@ function useLiveCaptionState(enabled: boolean) {
     const Ctx: typeof AudioContext =
       window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new Ctx({ sampleRate: TARGET_SR });
+    const inputChannels = track?.getSettings().channelCount;
+    captureFormatRef.current = {
+      sampleRate: ctx.sampleRate,
+      channels: typeof inputChannels === 'number' && Number.isInteger(inputChannels) ? inputChannels : 1,
+    };
     if (ctx.state === 'suspended') { try { await ctx.resume(); } catch { /* iOS gesture-gate */ } }
     const src = ctx.createMediaStreamSource(stream);
     // Monitor pre-gain raw input so a muted OS/host mic (tiny ~0.001 noise amplified by 12x) is still detected as silent.
@@ -287,18 +301,20 @@ function useLiveCaptionState(enabled: boolean) {
       // Fallback: ScriptProcessor (older WebViews without AudioWorklet).
       const sp = ctx.createScriptProcessor(4096, 1, 1);
       const ratio = ctx.sampleRate / TARGET_SR;
+      let fraction = 0;
       sp.onaudioprocess = (e) => {
         const input = e.inputBuffer.getChannelData(0);
-        const outLen = Math.floor(input.length / ratio);
-        if (outLen <= 0) return;
-        const pcm = new Int16Array(outLen);
-        for (let i = 0; i < outLen; i++) {
-          const pos = i * ratio;
+        const output: number[] = [];
+        let pos = fraction;
+        for (; pos < input.length; pos += ratio) {
           const i0 = Math.floor(pos);
-          const frac = pos - i0;
-          const s = (input[i0] * (1 - frac) + (input[i0 + 1] ?? input[i0]) * frac) * gain;
-          pcm[i] = softClip(s) * 32767;
+          const offset = pos - i0;
+          const s = (input[i0] * (1 - offset) + (input[i0 + 1] ?? input[i0]) * offset) * gain;
+          output.push(softClip(s) * 32767);
         }
+        fraction = pos - input.length;
+        if (!output.length) return;
+        const pcm = new Int16Array(output);
         forwardPcm(pcm.buffer);
       };
       node = sp;
@@ -422,7 +438,16 @@ function useLiveCaptionState(enabled: boolean) {
           } : l));
           break;
         case 'line_translation':
-          setLines((prev) => prev.map((l) => l.id === m.id ? { ...l, translation: m.text as string } : l));
+          setLines((prev) => prev.map((l) => l.id === m.id ? {
+            ...l, translation: m.text as string, translation_status: 'ready',
+          } : l));
+          break;
+        case 'line_translation_status':
+          setLines((prev) => prev.map((l) => l.id === m.id ? {
+            ...l,
+            translation_status: m.status as CaptionLine['translation_status'],
+            translation_error: m.error as string | undefined,
+          } : l));
           break;
         case 'partial':
           setPartial((m.text as string) || '');
@@ -439,8 +464,12 @@ function useLiveCaptionState(enabled: boolean) {
               speakers: (m.speakers as SpeakerStat[]) ?? [],
               dir: m.dir as string,
               active_provider: m.active_provider as string,
+              asr_mode: m.asr_mode as string,
+              connection_health: m.connection_health as string,
               provider_state: m.provider_state as string | null,
               provider_error: m.provider_error as string,
+              fallback_status: m.fallback_status as string,
+              fallback_notice: m.fallback_notice as string,
             });
           }
           break;
@@ -517,7 +546,7 @@ function useLiveCaptionState(enabled: boolean) {
     } catch (e) {
       setStarting(false); setError(e instanceof Error ? e.message : String(e)); return;
     }
-    const model = opts.model ?? 'whisper';
+    const model = opts.model ?? 'auto';
     const backend =
       model === 'stream' ? 'zipformer'
       : model === 'aliyun' ? 'whisper'
@@ -528,6 +557,8 @@ function useLiveCaptionState(enabled: boolean) {
       cmd: 'start',
       title: opts.title ?? null,
       device: 'browser',
+      capture_sample_rate_hz: captureFormatRef.current.sampleRate,
+      capture_channel_count: captureFormatRef.current.channels,
       loopback: false,
       to_word: false,
       vad: SENS[opts.sensitivity ?? 'high'],

@@ -64,11 +64,13 @@ def main():
     parser.add_argument('--require-cuda', action='store_true')
     parser.add_argument('--terms', type=Path, help='UTF-8 text, one expected term per line')
     parser.add_argument('--threads', type=int, default=4)
+    parser.add_argument('--beam-size', type=int, default=2)
     parser.add_argument('--trials', type=int, default=3)
     args = parser.parse_args()
     audio, rate = soundfile.read(args.wav, dtype='float32')
-    if rate != 16000 or audio.ndim != 1 or len(audio) < 1600 or args.trials < 1 or args.threads < 1:
-        parser.error('Expected mono 16 kHz audio at least 100 ms long, positive trials and threads')
+    if (rate != 16000 or audio.ndim != 1 or len(audio) < 1600 or args.trials < 1
+            or args.threads < 1 or not 1 <= args.beam_size <= 10):
+        parser.error('Expected mono 16 kHz audio at least 100 ms long, positive trials, threads, and beam size 1-10')
     reference = normalize(args.reference.read_text(encoding='utf-8-sig'))
     if not reference:
         parser.error('The reference transcript must not be blank')
@@ -78,7 +80,8 @@ def main():
     expected_terms = sum(count(reference, term) for term in terms)
     backend = make_backend({'model': args.model, 'language': args.language, 'device': args.device,
                             'cuda_compute_type': args.cuda_compute_type,
-                            'cpu_threads': args.threads, 'local_files_only': True})
+                            'cpu_threads': args.threads, 'local_files_only': True,
+                            'beam_size': args.beam_size})
     vram_before = gpu_used_mib()
     load_seconds = backend.load()
     if args.require_cuda and backend.device != 'cuda':
@@ -87,6 +90,7 @@ def main():
               'compute_type': backend.compute_type, 'device_warning': backend.device_warning,
               'audio_seconds': len(audio) / rate, 'load_seconds': load_seconds, 'trials': [],
               'whole_gpu_mib_before_load': vram_before, 'language': args.language, 'cpu_threads': args.threads}
+    report['beam_size'] = args.beam_size
     process = psutil.Process()
     for _ in range(args.trials):
         cpu_before = sum(process.cpu_times()[:2])

@@ -13,7 +13,7 @@
  * during development (Vite on port 3000) it falls back to https://localhost:5901.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { t, getLang } from '@/lib/i18n';
+import { t } from '@/lib/i18n';
 
 /** Whether the page is served by the caption service itself (this is the case for phone access) */
 const servedByService =
@@ -100,11 +100,20 @@ export interface CaptionLine {
   speaker_id: number;
   text: string;
   kind: 'key' | 'define' | null;
-  highlight_spans?: { start: number; end: number; text: string; reason: string }[];
+  highlight_spans?: {
+    start: number;
+    end: number;
+    text: string;
+    reason: string;
+    category?: string;
+    score?: number;
+  }[];
   reasons: string[];
   new_para: boolean;
   aiFixed?: boolean;   // Modified by AI real-time correction
   translation?: string;   // Translated subtitle for a sentence (shown below it)
+  translation_status?: 'pending' | 'ready' | 'failed' | 'unavailable' | 'cancelled' | 'not_needed';
+  translation_error?: string;
 }
 
 export interface AudioDevice {
@@ -132,8 +141,12 @@ export interface LiveStatus {
   speakers: SpeakerStat[];
   dir?: string;
   active_provider?: string;
+  asr_mode?: string;
+  connection_health?: string;
   provider_state?: string | null;
   provider_error?: string;
+  fallback_status?: string;
+  fallback_notice?: string;
 }
 
 export interface SummaryEvidenceSection {
@@ -152,6 +165,8 @@ export interface AiSummary {
   action_items?: string[];
   revision_questions?: (string | { question: string })[];
   evidence_sections?: SummaryEvidenceSection[];
+  summary_language?: string;
+  summary_citations?: SummaryEvidenceSection['evidence'];
 }
 
 export interface StartOptions {
@@ -164,7 +179,7 @@ export interface StartOptions {
   sensitivity?: 'std' | 'high' | 'max';
   courseId?: string | null;
   /** Recognition model: 'sensevoice'/'paraformer'=full-sentence; 'stream'=streaming (zipformer, words appear as you speak); 'shanghainese'=Regional dialect (wenet_ctc); 'aliyun'=Aliyun Mandarin; 'aliyun_wu'=Aliyun Shanghainese */
-  model?: ASRModelType | string;
+  model?: string;
   cloudAuthorized?: boolean;
   /** AI real-time correction: after text appears, let DeepSeek asynchronously fix homophone typos */
   aiCorrect?: boolean;
@@ -221,16 +236,18 @@ function softClip(x){ const a=Math.abs(x); if(a<=0.7) return x; return Math.sign
 class DsCapture extends AudioWorkletProcessor {
   constructor(o){ super(); const p=(o&&o.processorOptions)||{}; this.ratio=sampleRate/(p.targetSr||16000); this.frac=0; this.buf=[]; }
   process(inputs){
-    const ch = inputs[0] && inputs[0][0];
-    if(!ch) return true;
+    const channels = inputs[0];
+    if(!channels || !channels.length) return true;
+    const length = channels[0].length;
+    const read = (i) => { let sum=0; for(let c=0;c<channels.length;c++) sum+=channels[c][i]||0; return sum/channels.length; };
     let pos=this.frac;
-    for(; pos<ch.length; pos+=this.ratio){
+    for(; pos<length; pos+=this.ratio){
       const i0=Math.floor(pos), f=pos-i0;
-      const nx=(i0+1<ch.length)?ch[i0+1]:ch[i0];
-      const s=softClip(ch[i0]*(1-f)+nx*f);
+      const s0=read(i0), s1=read(i0+1<length?i0+1:i0);
+      const s=softClip(s0*(1-f)+s1*f);
       this.buf.push(Math.round(s*32767));
     }
-    this.frac=pos-ch.length;
+    this.frac=pos-length;
     if(this.buf.length>=1024){
       const pcm=new Int16Array(this.buf); this.buf.length=0;
       this.port.postMessage(pcm.buffer,[pcm.buffer]);
@@ -292,6 +309,7 @@ export function useLiveCaption() {
   const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aliveRef = useRef(true);
   const micRef = useRef<{ ctx: AudioContext; stream: MediaStream; node: AudioNode } | null>(null);
+  const captureFormatRef = useRef({ sampleRate: TARGET_SR, channels: 1 });
   // Phones/tablets suspend the AudioContext when the page goes to the background or the screen locks:
   // the socket stays open, so the UI would claim it is still recording while no audio is captured at all.
   // Track when audio last actually flowed and surface a stall.
@@ -370,6 +388,11 @@ export function useLiveCaption() {
     const Ctx: typeof AudioContext =
       window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new Ctx({ sampleRate: TARGET_SR });
+    const inputChannels = track?.getSettings().channelCount;
+    captureFormatRef.current = {
+      sampleRate: ctx.sampleRate,
+      channels: typeof inputChannels === 'number' && Number.isInteger(inputChannels) ? inputChannels : 1,
+    };
     // Context created after `await getUserMedia` may start suspended on some browsers -> resume immediately.
     if (ctx.state === 'suspended') {
       try { await ctx.resume(); } catch { /* ignore */ }
@@ -439,18 +462,20 @@ export function useLiveCaption() {
       const spBuf = ctx.sampleRate <= 24000 ? 1024 : 2048;
       const sp = ctx.createScriptProcessor(spBuf, 1, 1);
       const ratio = ctx.sampleRate / TARGET_SR;
+      let frac = 0;
       sp.onaudioprocess = (e) => {
         const input = e.inputBuffer.getChannelData(0);
-        const outLen = Math.floor(input.length / ratio);
-        if (outLen <= 0) return;
-        const pcm = new Int16Array(outLen);
-        for (let i = 0; i < outLen; i++) {
-          const pos = i * ratio;
+        const output: number[] = [];
+        let pos = frac;
+        for (; pos < input.length; pos += ratio) {
           const i0 = Math.floor(pos);
           const frac = pos - i0;
           const s = input[i0] * (1 - frac) + (input[i0 + 1] ?? input[i0]) * frac;
-          pcm[i] = Math.round(softClip(s) * 32767);
+          output.push(Math.round(softClip(s) * 32767));
         }
+        frac = pos - input.length;
+        if (!output.length) return;
+        const pcm = new Int16Array(output);
         forwardPcm(pcm.buffer);
       };
       node = sp;
@@ -695,10 +720,18 @@ export function useLiveCaption() {
           );
           break;
         case 'line_translation':
-          // An English sentence got translated → attach it below that sentence
           setLines((prev) =>
-            prev.map((l) => (l.id === m.id ? { ...l, translation: m.text as string } : l))
+            prev.map((l) => (l.id === m.id
+              ? { ...l, translation: m.text as string, translation_status: 'ready' }
+              : l))
           );
+          break;
+        case 'line_translation_status':
+          setLines((prev) => prev.map((l) => l.id === m.id ? {
+            ...l,
+            translation_status: m.status as CaptionLine['translation_status'],
+            translation_error: m.error as string | undefined,
+          } : l));
           break;
         case 'partial':
           setPartial((m.text as string) || '');
@@ -718,8 +751,12 @@ export function useLiveCaption() {
               speakers: (m.speakers as SpeakerStat[]) ?? [],
               dir: m.dir as string,
               active_provider: m.active_provider as string,
+              asr_mode: m.asr_mode as string,
+              connection_health: m.connection_health as string,
               provider_state: m.provider_state as string | null,
               provider_error: m.provider_error as string,
+              fallback_status: m.fallback_status as string,
+              fallback_notice: m.fallback_notice as string,
             });
           }
           break;
@@ -838,7 +875,7 @@ export function useLiveCaption() {
       // Model selection: sensevoice/paraformer=full-sentence; stream=streaming zipformer (words appear as you speak);
       // shanghainese=Regional dialect (wenet_ctc, backend auto-translates to standard captions);
       // aliyun=Cloud bilingual (aliyun_paraformer); aliyun_wu=Cloud regional (aliyun_funasr). Defaults to sensevoice.
-      let rawModel = opts.model ?? 'whisper';
+      let rawModel = opts.model ?? 'auto';
       if (['aliyun', 'paraformer', 'shanghainese', 'aliyun_wu', 'aliyun_multi', 'sensevoice', 'indicconformer'].includes(rawModel) || !rawModel) {
         rawModel = 'whisper';
       }
@@ -868,6 +905,8 @@ export function useLiveCaption() {
         title: opts.title ?? null,
         for_date: opts.forDate || null,
         device: opts.device ?? null,
+        capture_sample_rate_hz: captureFormatRef.current.sampleRate,
+        capture_channel_count: captureFormatRef.current.channels,
         loopback: dev ? dev.kind === 'loopback' : false,
         to_word: !!opts.toWord,
         only_key: !!opts.onlyKey,
@@ -903,13 +942,13 @@ export function useLiveCaption() {
    *  Omit `which` to use the content recorded live this time; when viewing a past class, pass in that class's lines. */
   const summarize = useCallback(
     async (title?: string, which?: { ts: string; speaker: string; text: string }[], sid?: string,
-           mat?: { fileIds?: string[]; auto?: boolean }): Promise<AiSummary> => {
+           mat?: { fileIds?: string[]; auto?: boolean }, language = 'en'): Promise<AiSummary> => {
       const r = await fetch(SERVICE_ORIGIN + '/api/summarize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Token': getToken() },
         // sid lets the backend identify this class's blackboard shots and fold them into the summary
         body: JSON.stringify({
-          title, lines: which ?? lines, dir: lastDir || undefined, sid: sid || liveSid || undefined, lang: getLang(),
+          title, lines: which ?? lines, dir: lastDir || undefined, sid: sid || liveSid || undefined, lang: language,
           // class material: explicit picks (manual mode) or auto-match against the hidden knowledge index
           file_ids: mat?.fileIds && mat.fileIds.length ? mat.fileIds : undefined,
           auto: mat?.auto || undefined,

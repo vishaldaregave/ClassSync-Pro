@@ -3,6 +3,7 @@ import json
 import pytest
 
 from backend.service.server import App, DeepSeek, Session
+from backend.service.server import split_caption_sentences
 from backend.service.highlight import Highlighter
 from backend.service.term_fix import TermFixer
 from backend.translation.adapter import TranslationAdapter
@@ -59,6 +60,15 @@ def test_smart_segmentation_carries_original_sources():
     assert session._public_caption(events[0]) == {}
 
 
+def test_caption_sentence_splitting_handles_periods_decimals_and_abbreviations():
+    text = "The value is 3.14. For e.g. cache memory, it is fast. अगला विषय शुरू।"
+    assert split_caption_sentences(text) == [
+        "The value is 3.14.",
+        "For e.g. cache memory, it is fast.",
+        "अगला विषय शुरू।",
+    ]
+
+
 def test_corrected_highlight_offsets_match_live_and_reopened(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -113,18 +123,18 @@ def test_llm_study_checks_answer_indexes_and_citations(monkeypatch):
                 'topic': 'Cache', 'difficulty': 'easy', 'concept_id': '2:0'}
     monkeypatch.setattr(adapter, 'chat_schema', lambda *args, **kwargs: {'items': [
         {**question, 'distractors': ['A', 'a!', 'B']}, {**question, 'concept_id': '9:0'},
-        {**question, 'question': 'Why does a cache store these values?'}, question, question]})
+        {**question, 'difficulty': 'unknown'}, question, question]})
     output = adapter.study([example], 'quiz')
     result = output['quiz']
     assert len(result) == 1 and result[0]['start'] == 12 and result[0]['ts'] == '00:12'
     assert result[0]['options'][result[0]['answer']] == 'recently used values'
     assert output['generation']['rejections'] == {
-        'duplicate_options': 1, 'unknown_concept': 1, 'unsupported_reasoning': 1}
+        'duplicate_options': 1, 'unknown_concept': 1, 'invalid_fields': 1}
     assert output['generation']['deduplicated'] == 1
     assert result[0]['id'] == adapter.study([example], 'quiz')['quiz'][0]['id']
     monkeypatch.setattr(adapter, '_chat', lambda *args, **kwargs: {'evidence': [
-        {'line_id': 9, 'quote': example['text']}, {'line_id': 2, 'quote': 'invented quote'},
-        {'line_id': 2, 'quote': example['text']}]})
+        {'line_id': 9, 'quote': example['text']}, {'line_id': 1, 'quote': 'invented quote'},
+        {'line_id': 1, 'quote': example['text']}]})
     assert adapter.ask([example], 'What does the cache store?')['cites'] == [
         {'line_id': 2, 'ts': '00:12', 'start': 12, 'text': example['text']}]
 
@@ -181,15 +191,17 @@ def test_lecture_summary_chunks_preserve_coverage_and_timestamps(monkeypatch):
         assert json_object
         assert max_tokens and retries == 0
         calls.append(payload)
-        return {'summary': 'Synthesized lecture'}
+        return {'selected': [1]}
 
     monkeypatch.setattr(adapter, '_chat', summarize)
     result = adapter.summarize(transcript)
-    assert result['summary'] == 'Synthesized lecture'
+    assert result['summary'].startswith('Lecture highlights\n\n')
     assert len(calls) == 1 and len(calls[0].encode('utf-8')) <= 1800
-    assert 'fact-1 ' in calls[0] and 'Supporting material' in calls[0]
+    assert 'fact-1 ' in calls[0] and 'fact-1 ' in result['summary']
     assert result['evidence_sections'][0]['first_line_id'] == 1
     assert result['evidence_sections'][-1]['last_line_id'] == 18
+    assert result['summary_citations'][-1]['line_id'] == result['evidence_sections'][-1]['first_line_id']
+    assert result['summary_citations'][-1]['ts'] == f"00:{result['summary_citations'][-1]['line_id']:02}"
 
 
 @pytest.mark.asyncio
@@ -355,7 +367,7 @@ def test_extracted_documents_and_board_stay_local(tmp_path, monkeypatch):
 def test_translation_does_not_pass_off_source_as_translation(monkeypatch):
     adapter = TranslationAdapter()
     monkeypatch.setattr(adapter.llm, 'chat', lambda *args, **options: 'Original text')
-    with pytest.raises(ValueError, match='distinct translation'):
+    with pytest.raises(ValueError, match='required response'):
         adapter.translate_text('Original text', 'en', 'hi')
 
 

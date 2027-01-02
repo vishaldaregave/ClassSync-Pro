@@ -180,6 +180,22 @@ class TermFixer:
             for next_idx, phrase in reversed(spans):
                 phrase_lower = phrase.lower()
 
+                # A configured acronym may be spoken as separated letter names ("A P I").
+                # Only accept a complete one-letter sequence, never approximate arbitrary words.
+                letters = re.sub(r"[^a-z0-9]", "", phrase_lower)
+                if (len(phrase.split()) >= 2
+                        and all(len(part) == 1 for part in phrase.split())
+                        and letters):
+                    acronym = next((term for term in self.terms
+                                    if re.fullmatch(r"[A-Z0-9]{2,10}", term)
+                                    and term.casefold() == letters), None)
+                    if acronym:
+                        record(i, next_idx, acronym, "spoken_acronym", 1.0)
+                        out_tokens.append(acronym)
+                        i = next_idx
+                        matched = True
+                        break
+
                 # Exact case-insensitive match
                 if phrase_lower in self._term_map:
                     canonical = self._term_map[phrase_lower]
@@ -212,7 +228,7 @@ class TermFixer:
                         cand_lower = candidate.lower()
                         if phrase_lower in (cand_lower + "s", cand_lower + "es") or cand_lower in (phrase_lower + "s", phrase_lower + "es"):
                             continue
-                        max_dist = 2 if len(cand_lower) >= 8 else 1
+                        max_dist = 1
                         dist = _levenshtein(phrase_lower, cand_lower)
                         if dist <= max_dist and phrase != candidate:
                             matches.append((dist, candidate))

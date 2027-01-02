@@ -4,6 +4,7 @@
 import unittest
 import sys
 import os
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVICE_DIR = os.path.normpath(os.path.join(HERE, "..", "service"))
@@ -52,6 +53,31 @@ class TestTermFixer(unittest.TestCase):
         raw_out, corr_out, _ = self.tf.fix(raw)
         self.assertEqual(raw_out, raw)
         self.assertIsInstance(corr_out, str)
+
+    def test_deterministic_term_fixture_accuracy_before_and_after(self):
+        cases = [
+            ("The shrodinger equation describes the state.", ["Schrodinger equation"]),
+            ("The CPU uses cash memory.", ["Cache Memory"]),
+            ("The round robbin policy schedules processes.", ["Round Robin"]),
+            ("The a p i returns a response.", ["API"]),
+        ]
+        before = after = 0
+        for raw, terms in cases:
+            fixer = TermFixer(terms=terms, fuzzy=True, include_builtin=False)
+            _, corrected, _ = fixer.fix_with_details(raw)
+            expected = terms[0]
+            pattern = re.compile(r"(?<!\w)" + re.escape(expected) + r"(?!\w)", re.IGNORECASE)
+            before += bool(pattern.search(raw))
+            after += bool(pattern.search(corrected))
+        assert before == 0
+        assert after == len(cases) == 4
+
+    def test_spoken_acronym_correction_requires_exact_letter_sequence(self):
+        fixer = TermFixer(["API"], include_builtin=False)
+        assert fixer.fix("Use the a p i endpoint.")[1] == "Use the API endpoint."
+        assert fixer.fix("The application programming interface changed.")[1] == (
+            "The application programming interface changed."
+        )
 
 
 if __name__ == "__main__":

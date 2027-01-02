@@ -2,7 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useLiveCaption, type CaptionLine } from '@/hooks/useLiveCaption';
 import { getAiDefault } from '@/lib/settings';
-import { TRANS_LANGS, type TransLang } from '@/lib/translateLangs';
+import {
+  DEFAULT_TRANSLATION_SOURCE,
+  DEFAULT_TRANSLATION_TARGET,
+  TRANS_SOURCE_LANGS,
+  TRANS_TARGET_LANGS,
+  type TransLang,
+} from '@/lib/translateLangs';
+import asrLanguageCatalog from '../../../../shared/asr_languages.json';
 
 function highlightedText(line: CaptionLine) {
   const chars = Array.from(line.text);
@@ -44,14 +51,15 @@ export default function RecordPage() {
   const [title, setTitle] = useState(defaultTitle());
   const [aiCorrect, setAiCorrect] = useState(() => getAiDefault('aiCorrect'));
   const [smartSeg, setSmartSeg] = useState(() => getAiDefault('smartSeg'));
-  const [model, setModel] = useState<'aliyun' | 'aliyun_wu' | 'aliyun_multi' | 'deepgram'>('aliyun');
+  const [model, setModel] = useState<'auto' | 'whisper' | 'deepgram'>('auto');
   const [cloudAuthorized, setCloudAuthorized] = useState(false);
-  const [translateFrom, setTranslateFrom] = useState<TransLang>('en');   // source (Transcript); off when from === to
-  const [recognitionLanguage, setRecognitionLanguage] = useState('');
-  const [translateTo, setTranslateTo] = useState<TransLang>('hi');       // target (Translation)
+  const [translateFrom, setTranslateFrom] = useState<TransLang>(DEFAULT_TRANSLATION_SOURCE);   // source (Transcript); off when from === to
+  const [recognitionLanguage, setRecognitionLanguage] = useState(asrLanguageCatalog.defaultSelection);
+  const [translateTo, setTranslateTo] = useState<TransLang>(DEFAULT_TRANSLATION_TARGET);       // target (Translation)
   const [subjects, setSubjects] = useState<string[]>([]);
   const [showTags, setShowTags] = useState(false);
   const [justSaved, setJustSaved] = useState<string>('');
+  const [captionMode, setCaptionMode] = useState<'bilingual' | 'original' | 'translated'>('bilingual');
   const boxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -118,9 +126,17 @@ export default function RecordPage() {
                 <div className="h-full bg-accent-500 transition-all duration-100" style={{ width: `${levelPct}%` }}></div>
               </div>
               <span className="text-xs text-foreground-400">{live.status.lines} lines</span>
-              {live.status.active_provider && <span className="text-xs text-foreground-500">{live.status.active_provider}{live.status.provider_state ? ` · ${live.status.provider_state}` : ''}</span>}
+              {live.status.active_provider && <span className="text-xs text-foreground-500">
+                {live.status.asr_mode ? `${live.status.asr_mode} · ` : ''}{live.status.active_provider}
+                {live.status.connection_health ? ` · ${live.status.connection_health}` : ''}
+              </span>}
             </div>
           </div>
+          {live.status.fallback_notice && (
+            <div className="mt-2 px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-800">
+              {live.status.fallback_notice}
+            </div>
+          )}
           {live.status.provider_error && (
             <div className="mt-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
               {live.status.provider_error}
@@ -156,6 +172,19 @@ export default function RecordPage() {
         </div>
 
         <div ref={boxRef} className="flex-1 overflow-y-auto px-5 pb-4 space-y-3">
+          <div role="group" aria-label="Caption display mode" className="sticky top-0 z-10 flex gap-1 bg-background-100/95 py-2">
+            {([
+              ['bilingual', 'Both'],
+              ['original', 'Original'],
+              ['translated', 'Translation'],
+            ] as const).map(([mode, label]) => (
+              <button key={mode} type="button" aria-pressed={captionMode === mode}
+                onClick={() => setCaptionMode(mode)}
+                className={`rounded-full px-3 py-1 text-xs ${captionMode === mode ? 'bg-accent-500 text-white' : 'bg-background-50 text-foreground-500 border border-background-200'}`}>
+                {label}
+              </button>
+            ))}
+          </div>
           {live.lines.length === 0 && !live.partial && (
             <p className="text-sm text-foreground-400 italic mt-6">
               {live.status.backlog > 0 ? 'Speech detected, transcribing...' : 'Microphone active, waiting for speech...'}
@@ -165,11 +194,23 @@ export default function RecordPage() {
             <div key={l.id} className={l.new_para ? 'pt-1' : ''}>
               <span className="text-[11px] text-foreground-400 font-mono mr-2">{l.ts}</span>
               <span className="text-xs font-medium text-accent-600 mr-2">{l.speaker}</span>
-              <span className={`text-sm leading-relaxed text-foreground-800 ${l.highlight_spans?.length ? '' : l.kind === 'key' ? 'bg-yellow-200/60 px-0.5 rounded' : l.kind === 'define' ? 'bg-green-200/60 px-0.5 rounded' : ''}`}>{highlightedText(l)}</span>
-              {l.translation && (
+              {captionMode !== 'translated' && (
+                <span className={`text-sm leading-relaxed text-foreground-800 ${l.highlight_spans?.length ? '' : l.kind === 'key' ? 'bg-yellow-200/60 px-0.5 rounded' : l.kind === 'define' ? 'bg-green-200/60 px-0.5 rounded' : ''}`}>{highlightedText(l)}</span>
+              )}
+              {captionMode !== 'original' && l.translation && (
                 <div className="mt-1 flex items-start gap-1.5 text-[13px] text-sky-700 bg-sky-50 border-l-2 border-sky-300 rounded-r px-2 py-1">
                   <i className="ri-translate-2 text-sky-400 mt-0.5"></i><span>{l.translation}</span>
                 </div>
+              )}
+              {captionMode !== 'original' && !l.translation && l.translation_status && (
+                <p className="mt-1 text-xs text-foreground-400" role="status">
+                  {l.translation_status === 'pending' ? 'Translating…' :
+                    l.translation_status === 'not_needed' ? 'Already in the selected language.' :
+                      l.translation_status === 'cancelled' ? 'Translation unfinished.' :
+                        l.translation_status === 'unavailable' ? 'Translation unavailable.' :
+                          'Translation failed.'}
+                  {l.translation_error && <span className="ml-1">{l.translation_error}</span>}
+                </p>
               )}
             </div>
           ))}
@@ -224,24 +265,21 @@ export default function RecordPage() {
           <Toggle on={smartSeg} set={setSmartSeg} icon="ri-scissors-cut-line" label="AI Smart Segmentation" desc="Semantically merges sentence fragments into full utterances" />
         </div>
 
-        {/* Recognition model: cloud General Speech, cloud dialects, or cloud multilingual */}
+        {/* Automatic uses Deepgram only when this recording and the account authorize cloud processing. */}
         <div>
-          <label className="text-xs text-foreground-500">Recognition model</label>
-          <div className="flex gap-1.5 mt-1.5">
-            {([['aliyun', 'General Speech'], ['aliyun_wu', 'Conversational'], ['aliyun_multi', 'Multilingual'], ['deepgram', 'Deepgram Nova-3']] as const).map(([v, l]) => (
-              <button key={v} onClick={() => setModel(v)}
-                className={`flex-1 px-3 py-2 rounded-xl text-xs border ${model === v ? 'bg-accent-500 text-white border-accent-500 font-medium' : 'bg-background-50 text-foreground-600 border-background-200'}`}>
-                {l}
+          <label className="text-xs text-foreground-500">Transcription mode</label>
+          <div className="grid grid-cols-3 gap-1.5 mt-1.5">
+            {([['auto', 'Automatic'], ['deepgram', 'Cloud'], ['whisper', 'Offline']] as const).map(([value, label]) => (
+              <button key={value} onClick={() => setModel(value)}
+                className={`px-3 py-2 rounded-xl text-xs border ${model === value ? 'bg-accent-500 text-white border-accent-500 font-medium' : 'bg-background-50 text-foreground-600 border-background-200'}`}>
+                {label}
               </button>
             ))}
           </div>
-          {model === 'aliyun_multi' && (
-            <p className="text-[11px] text-foreground-400 mt-1.5">Supports Indian and international language recognition, paired with live translation below</p>
-          )}
-          {model === 'deepgram' && (
+          {(model === 'auto' || model === 'deepgram') && (
             <label className="mt-2 flex items-start gap-2 text-xs text-foreground-600">
               <input type="checkbox" checked={cloudAuthorized} onChange={(event) => setCloudAuthorized(event.target.checked)} />
-              <span>Authorize sending classroom audio to the administrator-configured Deepgram region. Confirm classroom consent first.</span>
+              <span>Allow Automatic mode to use Deepgram, or authorize Cloud mode. Audio is sent only when this is checked and required account consent is present.</span>
             </label>
           )}
         </div>
@@ -250,13 +288,16 @@ export default function RecordPage() {
           Spoken language
           <select value={recognitionLanguage} onChange={(event) => setRecognitionLanguage(event.target.value)}
             className="mt-1.5 block w-full rounded-xl border border-background-200 bg-background-50 px-3 py-2 text-sm">
-            <option value="">Follow translation source</option>
-            <option value="en">English</option>
-            <option value="hi">Hindi</option>
-            <option value="mr">Marathi</option>
-            <option value="classroom">Mixed English / Hindi / Marathi</option>
+            {asrLanguageCatalog.selectionOptions.map((option) => (
+              <option key={option.id} value={option.id}>{option.label}</option>
+            ))}
           </select>
         </label>
+        {(model !== 'deepgram'
+          && (recognitionLanguage === asrLanguageCatalog.mixedProfile
+            || (recognitionLanguage === asrLanguageCatalog.followTranslationSource && translateFrom === 'hi-Latn'))) && (
+          <p className="mt-1 text-xs text-foreground-500">{asrLanguageCatalog.mixedOfflineNote}</p>
+        )}
 
         {/* Live translation: source (Transcript) ⇄ target (Translation); off when equal */}
         <div>
@@ -264,7 +305,7 @@ export default function RecordPage() {
           <div className="flex items-center gap-2 mt-1.5">
             <select value={translateFrom} onChange={(e) => setTranslateFrom(e.target.value as TransLang)}
               className="flex-1 px-3 py-2 rounded-xl bg-background-50 border border-background-200 text-sm focus:outline-none focus:border-accent-400">
-              {TRANS_LANGS.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
+              {TRANS_SOURCE_LANGS.map((l) => <option key={l.code} value={l.code} disabled={!l.validated}>{l.label}</option>)}
             </select>
             <button onClick={() => { setTranslateFrom(translateTo); setTranslateTo(translateFrom); }}
               className="w-9 h-9 flex items-center justify-center rounded-full bg-background-100 text-foreground-500 flex-shrink-0" title="Swap source and target">
@@ -272,9 +313,13 @@ export default function RecordPage() {
             </button>
             <select value={translateTo} onChange={(e) => setTranslateTo(e.target.value as TransLang)}
               className="flex-1 px-3 py-2 rounded-xl bg-background-50 border border-background-200 text-sm focus:outline-none focus:border-accent-400">
-              {TRANS_LANGS.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
+              {TRANS_TARGET_LANGS.map((l) => <option key={l.code} value={l.code} disabled={!l.validated}>{l.label}</option>)}
             </select>
           </div>
+          <p className="mt-1 text-[11px] text-amber-700" role="note">
+            <i className="ri-information-line mr-1"></i>
+            Local translation is experimental; verify technical terms, equations, numbers, and negation.
+          </p>
         </div>
 
         <div>

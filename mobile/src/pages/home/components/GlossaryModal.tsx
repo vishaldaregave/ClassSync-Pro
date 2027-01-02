@@ -40,7 +40,7 @@ export default function GlossaryModal({ isOpen, onClose, course, onSave }: Gloss
       <div className="space-y-5">
         {/* Hotwords */}
         <div>
-          <label className="text-xs font-semibold text-foreground-500 uppercase tracking-wider mb-2 block">Technical Terms / Hotwords (space separated)</label>
+          <label className="text-xs font-semibold text-foreground-500 uppercase tracking-wider mb-2 block">Technical Terms / Hotwords (spaces for single words; commas or new lines for phrases)</label>
           <textarea
             value={hotwords}
             onChange={(e) => setHotwords(e.target.value)}
@@ -66,10 +66,12 @@ export default function GlossaryModal({ isOpen, onClose, course, onSave }: Gloss
             </button>
           </div>
 
-          {corrections.length === 0 ? (\n            <p className="text-xs text-foreground-400 py-3 text-center">No correction rules</p>
+          {corrections.length === 0 ? (
+            <p className="text-xs text-foreground-400 py-3 text-center">No correction rules</p>
           ) : (
             <div className="space-y-2">
-              {corrections.map((rule, idx) => (\n                <div key={idx} className="flex items-center gap-2">
+              {corrections.map((rule, idx) => (
+                <div key={idx} className="flex items-center gap-2">
                   <input
                     type="text"
                     value={rule.from}

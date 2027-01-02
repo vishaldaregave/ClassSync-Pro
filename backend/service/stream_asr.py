@@ -29,6 +29,7 @@ recognized .text, so downstream doesn't need to run ASR again.
 import os
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -51,6 +52,58 @@ class StreamUtterance(Utterance):
     text: str = ""
     proc_s: float = 0.0
     provider_metadata: dict = field(default_factory=dict)
+
+
+class RecoveryAudioBuffer:
+    def __init__(self, max_samples):
+        self.max_samples = max(512, int(max_samples))
+        self.frames = deque()
+        self.samples = 0
+        self.dropped_samples = 0
+        self.replayed_overlap_samples = 0
+
+    def append(self, frame):
+        saved = np.asarray(frame, dtype=np.float32).copy()
+        self.frames.append(saved)
+        self.samples += len(saved)
+        while self.samples > self.max_samples and self.frames:
+            removed = self.frames.popleft()
+            self.samples -= len(removed)
+            self.dropped_samples += len(removed)
+
+    def discard_before(self, end_sample, total_samples):
+        start_sample = max(0, int(total_samples) - self.samples)
+        frame_aligned_end = int(end_sample) - int(end_sample) % 512
+        discard = max(0, min(self.samples, frame_aligned_end - start_sample))
+        remaining = discard
+        while remaining and self.frames:
+            frame = self.frames[0]
+            if len(frame) <= remaining:
+                self.frames.popleft()
+                self.samples -= len(frame)
+                remaining -= len(frame)
+            else:
+                self.frames[0] = frame[remaining:].copy()
+                self.samples -= remaining
+                remaining = 0
+        retained_start = start_sample + discard
+        self.replayed_overlap_samples += max(
+            0, min(int(end_sample), int(total_samples)) - retained_start,
+        )
+        return discard
+
+    def take(self, total_samples):
+        frames = list(self.frames)
+        start_sample = max(0, total_samples - self.samples)
+        dropped_seconds = self.dropped_samples / SR
+        self.clear()
+        return frames, start_sample, dropped_seconds
+
+    def clear(self):
+        self.frames.clear()
+        self.samples = 0
+        self.dropped_samples = 0
+        self.replayed_overlap_samples = 0
 
 
 class StreamingASR:
@@ -212,11 +265,31 @@ class ProviderStreamingASR:
         self.session_id = f"sess_{int(time.time()*1000)}"
         self.language = language or cfg.get("asr", {}).get("language", "en-IN")
         self.provider.stream_start(self.session_id, self.language)
+        asr_config = cfg.get("asr", {})
+        recovery_seconds = max(1, min(30, int(asr_config.get("auto_recovery_buffer_seconds", 12))))
+        self.recovery_audio = RecoveryAudioBuffer(recovery_seconds * SR)
         self.samples = 0
         self.buf = []
+        self.buf_start_sample = 0
         self.seg_start = 0.0
+        self.provider_time_offset = 0.0
         self.last_end = 0.0
         self.total_proc = 0.0
+        self.provider_audio_submitted_bytes = 0
+        self.provider_audio_sent_bytes = 0
+        self.provider_final_state = ""
+        self.provider_final_error = ""
+        self.provider_diagnostics = {}
+        self.pipeline_counts = {
+            "provider_events_consumed": 0,
+            "parsed_transcript_events": 0,
+            "interim_events_consumed": 0,
+            "final_events_consumed": 0,
+            "nonempty_final_events_consumed": 0,
+            "empty_final_events_consumed": 0,
+            "stream_utterances_created": 0,
+            "empty_final_caption_candidates": 0,
+        }
         self.load_s = 0.05
         self.speaking = False
         self.speech_prob = 0.0
@@ -235,11 +308,16 @@ class ProviderStreamingASR:
         t0 = time.time()
         self.buf.append(frame)
         self.samples += len(frame)
-        pcm_bytes = (frame * 32767.0).astype(np.int16).tobytes()
+        if self.provider.name == "deepgram":
+            self.recovery_audio.append(frame)
+        pcm_bytes = (frame * 32767.0).astype("<i2").tobytes()
         partials, finals = self.provider.feed_pcm16k(self.session_id, pcm_bytes)
         provider_metadata = {}
+        events = []
         if self.provider.name == "deepgram":
-            provider_metadata = self.provider.result_metadata(self.provider.take_last_events(self.session_id))
+            events = self.provider.take_last_events(self.session_id)
+            self._record_provider_events(events)
+            provider_metadata = self._result_metadata(events)
         stream_error = ""
         if self.provider.name == "deepgram":
             stream_error = self.provider.status(self.session_id)["error"]
@@ -255,32 +333,149 @@ class ProviderStreamingASR:
 
         if finals:
             text = " ".join(finals).strip()
-            end = self.samples / SR
-            audio = np.concatenate(self.buf) if self.buf else np.zeros(0, dtype=np.float32)
-            start = self.seg_start
-            self.buf = []
-            self.seg_start = end
-            return StreamUtterance(audio=audio, start=start, end=end, text=text,
-                                   proc_s=time.time() - t0, provider_metadata=provider_metadata)
+            utterance = self._make_final_utterance(
+                text, events, provider_metadata, proc_s=time.time() - t0,
+            )
+            if utterance is not None:
+                return utterance
         if stream_error and not self._provider_error_reported:
             self._provider_error_reported = True
             raise RuntimeError(stream_error)
         return None
+
+    def take_recovery_frames(self):
+        if self.provider.name != "deepgram":
+            return [], self.samples, 0.0
+        return self.recovery_audio.take(self.samples)
+
+    def _result_metadata(self, events):
+        metadata = self.provider.result_metadata(events)
+        if self.provider_time_offset:
+            for word in metadata.get("asr_words", []):
+                for key in ("start", "end"):
+                    if isinstance(word.get(key), (int, float)):
+                        word[key] = round(word[key] + self.provider_time_offset, 3)
+        return metadata
+
+    def _record_provider_events(self, events):
+        self.pipeline_counts["provider_events_consumed"] += len(events)
+        for event in events:
+            if event.get("type") != "Results":
+                continue
+            alternatives = event.get("channel", {}).get("alternatives") or []
+            transcript = alternatives[0].get("transcript") if alternatives else None
+            if isinstance(transcript, str):
+                self.pipeline_counts["parsed_transcript_events"] += 1
+            if not event.get("is_final"):
+                self.pipeline_counts["interim_events_consumed"] += 1
+                continue
+            self.pipeline_counts["final_events_consumed"] += 1
+            if isinstance(transcript, str) and transcript.strip():
+                self.pipeline_counts["nonempty_final_events_consumed"] += 1
+            else:
+                self.pipeline_counts["empty_final_events_consumed"] += 1
+
+    def _final_end_sample(self, events):
+        ends = []
+        for event in events:
+            if event.get("type") != "Results" or not event.get("is_final"):
+                continue
+            alternatives = event.get("channel", {}).get("alternatives") or []
+            text = alternatives[0].get("transcript", "") if alternatives else ""
+            start, duration = event.get("start"), event.get("duration")
+            if (not isinstance(text, str) or not text.strip()
+                    or not isinstance(start, (int, float))
+                    or not isinstance(duration, (int, float))
+                    or duration < 0):
+                continue
+            end = self.provider_time_offset + start + duration
+            if np.isfinite(end):
+                ends.append(round(end * SR))
+        start_sample = max(self.buf_start_sample, round(self.seg_start * SR))
+        if not ends:
+            return self.samples
+        end_sample = max(ends)
+        if end_sample <= start_sample or end_sample > self.samples:
+            return self.samples
+        return max(start_sample, end_sample)
+
+    def _make_final_utterance(self, text, events, provider_metadata, forced=False, proc_s=0.0):
+        text = (text or "").strip()
+        if not text:
+            self.pipeline_counts["empty_final_caption_candidates"] += 1
+            return None
+        end_sample = self._final_end_sample(events)
+        end = max(self.seg_start, end_sample / SR)
+        audio = np.concatenate(self.buf) if self.buf else np.zeros(0, dtype=np.float32)
+        prefix_samples = max(0, min(len(audio), end_sample - self.buf_start_sample))
+        caption_audio = audio[:prefix_samples]
+        remaining_audio = audio[prefix_samples:]
+        self.buf = [remaining_audio] if remaining_audio.size else []
+        self.buf_start_sample = end_sample
+        start = self.seg_start
+        self.seg_start = end
+        self.last_end = end
+        if self.provider.name == "deepgram":
+            self.recovery_audio.discard_before(end_sample, self.samples)
+        self.pipeline_counts["stream_utterances_created"] += 1
+        return StreamUtterance(
+            audio=caption_audio, start=start, end=end, gap_before=0.0, text=text,
+            forced=forced, proc_s=proc_s, provider_metadata=provider_metadata,
+        )
+
+    def diagnostics_snapshot(self):
+        provider = {}
+        if self.provider.name == "deepgram":
+            provider = (self.provider_diagnostics or
+                        self.provider.status(self.session_id))
+        return {
+            "provider": dict(provider),
+            "stream": dict(self.pipeline_counts),
+            "recovery_audio": {
+                "buffered_samples": self.recovery_audio.samples,
+                "overflow_dropped_samples": self.recovery_audio.dropped_samples,
+                "frame_alignment_overlap_samples": self.recovery_audio.replayed_overlap_samples,
+            },
+        }
 
     def flush(self):
         if self.provider.name == "deepgram":
             self.provider.finish(self.session_id)
         finals = self.provider.finals(self.session_id)
         provider_metadata = {}
+        events = []
         if self.provider.name == "deepgram":
-            provider_metadata = self.provider.result_metadata(self.provider.take_last_events(self.session_id))
+            events = self.provider.take_last_events(self.session_id)
+            self._record_provider_events(events)
+            provider_metadata = self._result_metadata(events)
+            connection = self.provider.sessions.get(self.session_id)
+            if connection is not None:
+                self.provider_audio_submitted_bytes = connection.submitted
+                self.provider_audio_sent_bytes = connection.sent
+            status = self.provider.status(self.session_id)
+            self.provider_final_state = status["state"]
+            self.provider_final_error = status["error"]
+            self.provider_diagnostics = dict(status)
+        utterance = None
         self.provider.close(self.session_id)
-        if finals or (self.buf and len(self.buf) > 0):
-            text = " ".join(finals).strip()
-            end = self.samples / SR
-            audio = np.concatenate(self.buf) if self.buf else np.zeros(0, dtype=np.float32)
-            self.buf = []
-            if text:
-                return StreamUtterance(audio=audio, start=self.seg_start, end=end, text=text, forced=True,
-                                       provider_metadata=provider_metadata)
-        return None
+        if finals:
+            utterance = self._make_final_utterance(
+                " ".join(finals), events, provider_metadata, forced=True,
+            )
+        return utterance
+
+    def drain_pending_finals(self):
+        if self.provider.name != "deepgram":
+            return None
+        finals = self.provider.finals(self.session_id)
+        events = self.provider.take_last_events(self.session_id)
+        self._record_provider_events(events)
+        provider_metadata = self._result_metadata(events)
+        utterance = self._make_final_utterance(
+            " ".join(finals), events, provider_metadata,
+        ) if finals else None
+        status = self.provider.status(self.session_id)
+        self.provider_final_state = status["state"]
+        self.provider_final_error = status["error"]
+        self.provider_diagnostics = dict(status)
+        return utterance

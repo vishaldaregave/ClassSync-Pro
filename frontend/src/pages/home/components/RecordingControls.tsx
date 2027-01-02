@@ -2,13 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AudioDevice, LiveStatus } from '@/hooks/useLiveCaption';
 import { SERVICE_ORIGIN, getToken, setToken, MAX_GAIN } from '@/hooks/useLiveCaption';
 import { loadSettings, type ASRModelType } from '@/lib/settings';
-import { useAuth } from '@/hooks/useAuth';
 import { useT, t } from '@/lib/i18n';
-import { TRANS_LANGS, type TransLang } from '@/lib/translateLangs';
+import {
+  TRANS_SOURCE_LANGS,
+  TRANS_TARGET_LANGS,
+  type TransLang,
+} from '@/lib/translateLangs';
 import Select from '@/components/base/Select';
-
-// Cloud models regular users may pick; local/technical models are admin-only.
-const CLOUD_MODELS = ['aliyun', 'aliyun_wu', 'aliyun_multi'] as const;
+import asrLanguageCatalog from '../../../../../shared/asr_languages.json';
 
 function defaultCourseName(): string {
   const d = new Date();
@@ -114,8 +115,6 @@ export default function RecordingControls({
   onRenameSession,
 }: RecordingControlsProps) {
   const t = useT();
-  const { user } = useAuth();
-  const isAdmin = user?.role === 'admin';   // Only admins may pick local/technical models
   const [defaults] = useState(loadSettings);   // Defaults from settings (remembered on this device)
   const [device, setDevice] = useState<string | null>(null);
   const [sensitivity, setSensitivity] = useState<'std' | 'high' | 'max'>(defaults.sensitivity);
@@ -143,7 +142,7 @@ export default function RecordingControls({
   const [smartSeg, setSmartSeg] = useState(defaults.smartSeg);     // AI smart sentence splitting (defaults from settings)
   const [separateMulti, setSeparateMulti] = useState(false);       // experimental: split simultaneous speakers (GPU separation)
   const [translateFrom, setTranslateFrom] = useState(defaults.translateFrom);   // source language; off when from === to
-  const [recognitionLanguage, setRecognitionLanguage] = useState('');
+  const [recognitionLanguage, setRecognitionLanguage] = useState(asrLanguageCatalog.defaultSelection);
   const [translateTo, setTranslateTo] = useState(defaults.translateTo);         // target language; default follows the UI language
   const [subjects, setSubjects] = useState<string[]>([]);         // Checked subject tags
   const [subjOpen, setSubjOpen] = useState(false);                // Whether the subject-tag dropdown is expanded
@@ -210,7 +209,7 @@ export default function RecordingControls({
                   if (e.key !== 'Enter' || starting) return;   // allow while the socket is still connecting; start() waits for it
                   // Viewing a saved session: Enter renames it (don't accidentally start a new recording).
                   if (renameSid) { void doRename(); return; }
-                  onStart({ device: effectiveDevice, sensitivity, toWord, courseId: courseId || null, model, title: courseName.trim() || defaultCourseName(), aiCorrect, smartSeg, separateMulti, recognitionLanguage, translateFrom, translateTo, subjects });
+                  onStart({ device: effectiveDevice, sensitivity, toWord, courseId: courseId || null, model, cloudAuthorized, title: courseName.trim() || defaultCourseName(), aiCorrect, smartSeg, separateMulti, recognitionLanguage, translateFrom, translateTo, subjects });
                 }}
                 placeholder={t('course_name_e_g_calculus_lecture_3')}
                 title={renameSid ? t('rename_this_session_press_enter_to_save') : t('this_class_s_name_edit_it_directly')}
@@ -348,7 +347,10 @@ export default function RecordingControls({
                 {status.lines} {t('lines')}
               </span>
               {status.active_provider && (
-                <span className="text-xs text-foreground-500">{status.active_provider}{status.provider_state ? ` · ${status.provider_state}` : ''}</span>
+                <span className="text-xs text-foreground-500">
+                  {status.asr_mode ? `${status.asr_mode} · ` : ''}{status.active_provider}
+                  {status.connection_health ? ` · ${status.connection_health}` : ''}
+                </span>
               )}
               {status.speakers.length > 1 && (
                 <span className="text-xs text-primary-500 font-mono">
@@ -358,6 +360,13 @@ export default function RecordingControls({
             </div>
           )}
         </div>
+
+        {uiStatus !== 'idle' && status.fallback_notice && (
+          <div className="px-4 pb-2 text-xs text-blue-800">{status.fallback_notice}</div>
+        )}
+        {uiStatus !== 'idle' && status.provider_error && (
+          <div className="px-4 pb-2 text-xs text-amber-700">{status.provider_error}</div>
+        )}
 
         {uiStatus === 'idle' && (
           <div className="flex flex-wrap items-center gap-2">
@@ -374,10 +383,10 @@ export default function RecordingControls({
               ]}
             />
 
-            {model === 'deepgram' && (
+            {(model === 'auto' || model === 'deepgram') && (
               <label className="basis-full inline-flex items-start gap-2 text-xs text-foreground-600">
                 <input type="checkbox" checked={cloudAuthorized} onChange={(event) => setCloudAuthorized(event.target.checked)} />
-                <span>Authorize sending classroom audio to the administrator-configured Deepgram region. Confirm classroom consent first.</span>
+                <span>Allow Automatic mode to use Deepgram, or authorize Cloud mode. Audio is sent only when this is checked and required account consent is present.</span>
               </label>
             )}
 
@@ -388,30 +397,27 @@ export default function RecordingControls({
               maxTrigger="max-w-[180px] sm:max-w-[240px] lg:max-w-none"
               title={t('nav.settings')}
               options={[
-                { value: 'whisper', label: 'Whisper (Multilingual / Local)' },
-                { value: 'indicconformer', label: 'IndicConformer (Local AI4Bharat)' },
-                { value: 'sarvam', label: 'Sarvam Streaming (Saaras v3)' },
-                { value: 'bhashini', label: 'Bhashini (ULCA Pipeline)' },
-                { value: 'deepgram', label: 'Deepgram Nova-3 (Online)' },
-                { value: 'zipformer', label: 'Zipformer (Streaming)' },
-                ...(isAdmin ? [
-                  { value: 'sensevoice', label: 'SenseVoice (Legacy)' },
-                ] : []),
+                { value: 'auto', label: 'Automatic (Deepgram first, local fallback)' },
+                { value: 'deepgram', label: 'Cloud — Deepgram Nova-3' },
+                { value: 'whisper', label: 'Offline — Faster-Whisper' },
               ]}
             />
 
-            {model === 'whisper' && (
-              <label className="inline-flex items-center gap-1 text-xs">
-                Spoken language
-                <select value={recognitionLanguage} onChange={(event) => setRecognitionLanguage(event.target.value)}
-                  className="rounded-full border border-background-200 bg-background-100 px-2 py-2 text-xs">
-                  <option value="">Follow translation source</option>
-                  <option value="en">English</option>
-                  <option value="hi">Hindi</option>
-                  <option value="mr">Marathi</option>
-                  <option value="classroom">Mixed English / Hindi / Marathi</option>
-                </select>
-              </label>
+            <label className="inline-flex items-center gap-1 text-xs">
+              Spoken language
+              <select value={recognitionLanguage} onChange={(event) => setRecognitionLanguage(event.target.value)}
+                className="rounded-full border border-background-200 bg-background-100 px-2 py-2 text-xs">
+                {asrLanguageCatalog.selectionOptions.map((option) => (
+                  <option key={option.id} value={option.id}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+            {(model !== 'deepgram'
+              && (recognitionLanguage === asrLanguageCatalog.mixedProfile
+                || (recognitionLanguage === asrLanguageCatalog.followTranslationSource && translateFrom === 'hi-Latn'))) && (
+              <p className="basis-full text-xs text-foreground-500">
+                {asrLanguageCatalog.mixedOfflineNote}
+              </p>
             )}
             {/* Live translation: [source] ⇄ [target]. Off when source === target. */}
             <div className="inline-flex items-center gap-1" title={t('add_a_translated_caption_line_left_spoken_lan')}>
@@ -421,7 +427,7 @@ export default function RecordingControls({
                 icon="ri-translate-2"
                 maxTrigger="max-w-[96px] sm:max-w-[130px]"
                 title={t('source_language_what_is_spoken')}
-                options={TRANS_LANGS.map((l) => ({ value: l.code, label: t(l.label) }))}
+                options={TRANS_SOURCE_LANGS.map((l) => ({ value: l.code, label: l.label, disabled: !l.validated }))}
               />
               <button
                 type="button"
@@ -436,9 +442,12 @@ export default function RecordingControls({
                 onChange={(v) => setTranslateTo(v as TransLang)}
                 maxTrigger="max-w-[96px] sm:max-w-[130px]"
                 title={t('target_language_translate_into')}
-                options={TRANS_LANGS.map((l) => ({ value: l.code, label: t(l.label) }))}
+                options={TRANS_TARGET_LANGS.map((l) => ({ value: l.code, label: l.label, disabled: !l.validated }))}
               />
             </div>
+            <p className="mt-1 text-[11px] text-amber-700" role="note">
+              <i className="ri-information-line mr-1"></i>{t('translation_quality_notice')}
+            </p>
 
             {/* Subject tags: check the subjects this session covers (syllabus names) to give AI correction/translation context, for better accuracy */}
             <div className="relative inline-flex">

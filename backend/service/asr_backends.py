@@ -18,13 +18,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BACKEND_ROOT = os.path.normpath(os.path.join(HERE, ".."))
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
+from asr.languages import provider_language
 
 _WHISPER_CACHE = {}
 _WHISPER_INFER_LOCKS = {}
 _WHISPER_CACHE_LOCK = threading.Lock()
 _CUDA_DLL_DIRS = {}
 _LOG = logging.getLogger(__name__)
-CLASSROOM_LANGUAGES = frozenset({"en", "hi", "mr"})
+CLASSROOM_LANGUAGES = frozenset(provider_language("mixed", "whisper")["detectionLanguages"])
 _DEVANAGARI = re.compile(r"[\u0900-\u097f]")
 
 
@@ -83,7 +84,9 @@ def normalize_whisper_lang(lang_code: str) -> str:
         return "en"
     code = str(lang_code).strip().lower().replace("_", "-")
     primary = code.split("-")[0]
-    return primary if primary in WHISPER_LANGUAGES else "en"
+    if primary not in WHISPER_LANGUAGES:
+        raise ValueError(f"Whisper does not support language code {lang_code!r}.")
+    return primary
 
 
 class Backend:
@@ -208,8 +211,14 @@ class WhisperBackend(Backend):
     def transcribe(self, audio, with_prompt=True, beam_size=None, preview=False):
         if len(audio) < 1600 or not np.any(audio):
             return ""
+        configured_hotwords = (
+            self.cfg.get("_whisper_hotwords")
+            if "_whisper_hotwords" in self.cfg else self.cfg.get("hotwords")
+        )
+        if isinstance(configured_hotwords, (list, tuple)):
+            configured_hotwords = ", ".join(str(term).strip() for term in configured_hotwords if str(term).strip())
         kw = {
-            "hotwords": self.cfg.get("hotwords") or None,
+            "hotwords": str(configured_hotwords or "").strip() or None,
             "without_timestamps": True,
             "temperature": 0.0,
             "no_speech_threshold": 0.6,
@@ -220,7 +229,8 @@ class WhisperBackend(Backend):
         if with_prompt and self.cfg.get("prompt"):
             kw["initial_prompt"] = self.cfg["prompt"]
         language = self.cfg.get("language", "en")
-        lang = None if language in ("auto", "classroom") else normalize_whisper_lang(language)
+        mixed = language in ("mixed", "classroom")
+        lang = None if language == "auto" or mixed else normalize_whisper_lang(language)
         bs = int(beam_size if beam_size is not None else self.cfg.get("beam_size", 2))
         with self._decode_lock:
             try:
@@ -239,16 +249,17 @@ class WhisperBackend(Backend):
 
     def _segments(self, audio, language, beam_size, options):
         with self._infer_lock:
-            if self.cfg.get("language") == "classroom" and self.model.model.is_multilingual:
+            mixed = self.cfg.get("language") in ("mixed", "classroom")
+            if mixed and self.model.model.is_multilingual:
                 _, _, probabilities = self.model.detect_language(audio=audio)
-                candidates = [(code, confidence) for code, confidence in probabilities if code in CLASSROOM_LANGUAGES]
+                candidates = [(code, confidence) for code, confidence in probabilities
+                              if code in CLASSROOM_LANGUAGES]
                 language = max(candidates, key=lambda candidate: candidate[1], default=(None, 0))[0]
             if language in ("hi", "mr"):
                 options = dict(options)
-                for hint in ("hotwords", "initial_prompt"):
-                    value = options.get(hint)
-                    if isinstance(value, str) and not _DEVANAGARI.search(value):
-                        options.pop(hint)
+                value = options.get("initial_prompt")
+                if not mixed and isinstance(value, str) and not _DEVANAGARI.search(value):
+                    options.pop("initial_prompt")
             segments, _ = self.model.transcribe(audio, language=language, beam_size=beam_size,
                                                 condition_on_previous_text=False, vad_filter=False, **options)
             segments = list(segments)

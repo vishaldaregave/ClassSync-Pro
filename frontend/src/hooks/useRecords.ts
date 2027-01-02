@@ -108,6 +108,8 @@ export interface CourseMock {
 
 export interface SavedSummary {
   evidence_sections?: SummaryEvidenceSection[];
+  summary_language?: string;
+  summary_citations?: SummaryEvidenceSection['evidence'];
   summary?: string;
   key_points?: string[];
   corrections?: string[];
@@ -122,11 +124,20 @@ export interface TranscriptLine {
   speaker_id: number;
   text: string;
   kind: 'key' | 'define' | null;
-  highlight_spans?: { start: number; end: number; text: string; reason: string }[];
+  highlight_spans?: {
+    start: number;
+    end: number;
+    text: string;
+    reason: string;
+    category?: string;
+    score?: number;
+  }[];
   new_para: boolean;
   edited?: boolean;
   /** Translated subtitle for a sentence (shown underneath) */
   translation?: string;
+  translation_status?: 'pending' | 'ready' | 'failed' | 'unavailable' | 'cancelled' | 'not_needed';
+  translation_error?: string;
   /** Seconds relative to class start, used to jump the audio when a timestamp is clicked */
   start?: number;
   end?: number;
@@ -176,7 +187,7 @@ export function officialPageUrl(schoolId: string, course: string): string {
   return `${SERVICE_ORIGIN}/api/syllabus/page/${encodeURIComponent(schoolId)}/${encodeURIComponent(course)}?token=${encodeURIComponent(getToken())}`;
 }
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(SERVICE_ORIGIN + path, {
     ...init,
     headers: { 'Content-Type': 'application/json', 'X-Token': getToken(), ...(init?.headers ?? {}) },
@@ -251,6 +262,14 @@ export function useRecords() {
 
   const loadTranscript = useCallback(
     (sid: string) => api<{ dir: string; lines: TranscriptLine[] }>(`/api/transcript/${encodeURIComponent(sid)}`),
+    []
+  );
+  const retryTranslation = useCallback(
+    (sid: string, lineId: number) =>
+      api<{ status: 'translated' | 'already_target'; translated_text?: string }>(
+        `/api/transcript/${encodeURIComponent(sid)}/translation/${lineId}/retry`,
+        { method: 'POST' }
+      ),
     []
   );
 
@@ -397,13 +416,13 @@ export function useRecords() {
    *  - By tag (all recordings with that tag): pass tag, uses { tag }.
    * Server-side cached; refresh forces recomputation.
    */
-  const courseBody = (name: string, refresh: boolean, aiOnly: boolean, tag?: string) =>
+  const courseBody = (name: string, refresh: boolean, aiOnly: boolean, tag?: string, language: string = getLang()) =>
     JSON.stringify(tag
-      ? { tag, refresh, ai_only: aiOnly, lang: getLang() }
-      : { name, refresh, ai_only: aiOnly, lang: getLang() });
+      ? { tag, refresh, ai_only: aiOnly, lang: language }
+      : { name, refresh, ai_only: aiOnly, lang: language });
   const courseSummary = useCallback(
-    (name: string, refresh = false, aiOnly = false, tag?: string) =>
-      api<CourseSummary>('/api/course/summary', { method: 'POST', body: courseBody(name, refresh, aiOnly, tag) }),
+    (name: string, refresh = false, aiOnly = false, tag?: string, language = 'en') =>
+      api<CourseSummary>('/api/course/summary', { method: 'POST', body: courseBody(name, refresh, aiOnly, tag, language) }),
     []
   );
   const courseExam = useCallback(
@@ -464,7 +483,7 @@ export function useRecords() {
     []
   );
 
-  return { sessions, loading, error, reload, loadTranscript, editLine, loadEdits, loadSummary, saveSummary, loadNote, saveNote, markLine, autoHighlight, renameSpeaker, renameSession, learnTerm, importTimetable, importTimetablePdf, saveSchedule, loadSchedule, listSyllabus, getSyllabus, listSchools, listVoices, addVoiceprint, deleteVoiceprint, courseSummary, courseExam, courseMock, setSessionTags, createShare, revokeShare };
+  return { sessions, loading, error, reload, loadTranscript, retryTranslation, editLine, loadEdits, loadSummary, saveSummary, loadNote, saveNote, markLine, autoHighlight, renameSpeaker, renameSession, learnTerm, importTimetable, importTimetablePdf, saveSchedule, loadSchedule, listSyllabus, getSyllabus, listSchools, listVoices, addVoiceprint, deleteVoiceprint, courseSummary, courseExam, courseMock, setSessionTags, createShare, revokeShare };
 }
 
 /** Share link (for others to open, no token required) */

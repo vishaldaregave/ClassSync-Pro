@@ -45,6 +45,18 @@ export interface TranscriptionLine {
   end: number;
   speaker: string;
   text: string;
+  kind?: 'key' | 'define' | null;
+  highlight_spans?: { start: number; end: number; text: string; reason: string; category?: string; score?: number }[];
+  translation?: string;
+  translation_status?: 'pending' | 'ready' | 'failed' | 'unavailable' | 'cancelled' | 'not_needed';
+  translation_error?: string;
+}
+
+export interface SummaryCitation {
+  line_id: number;
+  ts: string;
+  start: number;
+  quote: string;
 }
 
 export interface SessionDetail {
@@ -55,6 +67,8 @@ export interface SessionDetail {
   course_id?: string;
   tags: string[];
   transcription: TranscriptionLine[];
+  summary_language?: string;
+  summary_citations?: SummaryCitation[];
   summary?: string;
   key_points?: string[];
   corrections?: string[];   // AI-flagged mishearings ("Misheard X Should be Y"), one-click replaceable
@@ -200,12 +214,14 @@ export function useSessionDetail(sid: string | null) {
       // Transcript body
       const t = await apiFetch<{ dir: string; lines: Record<string, unknown>[] }>(`/api/transcript/${enc}`);
       // Summary (may not exist, ignore errors)
+      let saved: Pick<SessionDetail, 'summary_language' | 'summary_citations'> = {};
       let summary: string | undefined;
       let key_points: string[] | undefined;
       let corrections: string[] | undefined;
       let applied: string[] | undefined;
       try {
-        const s = await apiFetch<{ summary?: string; key_points?: string[]; corrections?: string[]; applied?: string[] }>(`/api/transcript/${enc}/summary`);
+        const s = await apiFetch<{ summary?: string; key_points?: string[]; corrections?: string[]; applied?: string[]; summary_language?: string; summary_citations?: SummaryCitation[] }>(`/api/transcript/${enc}/summary`);
+        saved = { summary_language: s.summary_language, summary_citations: s.summary_citations };
         summary = s.summary; key_points = s.key_points; corrections = s.corrections; applied = s.applied;
       } catch { /* no summary was ever saved */ }
       // Whiteboard shots (may not exist)
@@ -227,8 +243,11 @@ export function useSessionDetail(sid: string | null) {
           end: (l.end as number) || 0,
           speaker: (l.speaker as string) || '',
           text: (l.text as string) || '',
+          translation: l.translation as string | undefined,
+          translation_status: l.translation_status as TranscriptionLine['translation_status'],
+          translation_error: l.translation_error as string | undefined,
         })),
-        summary, key_points, corrections, applied, shots,
+        summary, key_points, corrections, applied, shots, ...saved,
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load');

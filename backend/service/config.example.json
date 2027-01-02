@@ -27,7 +27,9 @@
   "max_para_seconds": 45
  },
  "asr": {
+  "mode": "auto",
   "backend": "whisper",
+  "auto_recovery_buffer_seconds": 12,
   "greek_symbols": true,
   "accent_fuzzy": true,
   "indicconformer": {
@@ -51,6 +53,7 @@
    "endpoint": "wss://api.in.deepgram.com/v1/listen",
    "max_audio_seconds": 5400,
    "endpointing_ms": 450,
+   "multilingual_endpointing_ms": 100,
    "max_keyterms": 24
   },
   "sensevoice": {

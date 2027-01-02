@@ -189,7 +189,7 @@ def test_classroom_language_detects_each_chunk_with_allowlist(is_multilingual, e
     assert selected == expected
 
 
-def test_indic_decode_ignores_latin_only_bias_but_preserves_devanagari():
+def test_indic_decode_keeps_course_hotwords_and_script_matched_initial_prompt():
     backend = make_backend({'language': 'hi', 'hotwords': 'matrix Maxwell',
                             'prompt': '\u092f\u0939 \u0915\u0915\u094d\u0937\u093e \u0939\u0948'})
     backend._infer_lock = threading.Lock()
@@ -204,9 +204,66 @@ def test_indic_decode_ignores_latin_only_bias_but_preserves_devanagari():
     backend.transcribe(audio)
     backend.cfg['language'] = 'en'
     backend.transcribe(audio)
-    assert 'hotwords' not in options[0]
+    assert options[0]['hotwords'] == 'matrix Maxwell'
     assert options[0]['initial_prompt'] == backend.cfg['prompt']
     assert options[1]['hotwords'] == 'matrix Maxwell'
+    assert options[1]['initial_prompt'] == backend.cfg['prompt']
+
+
+def test_mixed_whisper_detects_one_supported_language_per_vad_chunk_and_keeps_hotwords():
+    backend = make_backend({
+        'language': 'mixed',
+        '_whisper_hotwords': 'Operating System, संगणक प्रणाली',
+    })
+    backend._infer_lock = threading.Lock()
+    calls = []
+
+    def decode(audio, **kwargs):
+        calls.append(kwargs)
+        return iter([SimpleNamespace(text='caption')]), None
+
+    detections = []
+    predictions = iter([
+        ('hi', 0.9, [('hi', 0.9), ('en', 0.1)]),
+        ('en', 0.85, [('en', 0.85), ('mr', 0.15)]),
+    ])
+
+    def detect_language(**kwargs):
+        detections.append(kwargs['audio'])
+        return next(predictions)
+
+    backend.model = SimpleNamespace(
+        model=SimpleNamespace(is_multilingual=True),
+        detect_language=detect_language,
+        transcribe=decode,
+    )
+    backend.device = 'cpu'
+
+    chunk = np.ones(1600, dtype=np.float32)
+    assert backend.transcribe(chunk) == 'caption'
+    assert backend.transcribe(chunk) == 'caption'
+    assert len(detections) == 2
+    assert [call['language'] for call in calls] == ['hi', 'en']
+    assert calls[0]['hotwords'] == 'Operating System, संगणक प्रणाली'
+
+
+def test_whisper_provider_uses_mixed_chunk_detection_and_hotwords():
+    provider = WhisperProvider({"asr": {"_whisper_hotwords": ["data structure", "डेटा संरचना"]}})
+    calls = []
+    provider._model = SimpleNamespace(
+        model=SimpleNamespace(is_multilingual=True),
+        detect_language=lambda **kwargs: (
+            "mr", 0.8, [("mr", 0.8), ("en", 0.2)],
+        ),
+        transcribe=lambda audio, **kwargs: (
+            calls.append(kwargs) or iter([SimpleNamespace(text="caption")]),
+            None,
+        ),
+    )
+
+    assert provider.transcribe_segment(np.ones(1600, dtype=np.float32), language="mixed") == "caption"
+    assert calls[0]["language"] == "mr"
+    assert calls[0]["hotwords"] == "data structure, डेटा संरचना"
 
 
 def test_indic_finals_retry_phrase_loop_without_trimming_caption():
@@ -230,10 +287,11 @@ def test_indic_finals_retry_phrase_loop_without_trimming_caption():
 
 @pytest.mark.parametrize('request_data,expected', [
     ({'translate_from': 'en', 'recognition_language': 'mr'}, 'mr'),
-    ({'translate_from': 'en', 'recognition_language': 'classroom'}, 'classroom'),
+    ({'translate_from': 'en', 'recognition_language': 'classroom'}, 'mixed'),
+    ({'translate_from': 'en', 'recognition_language': 'en'}, 'en-IN'),
     ({'translate_from': 'hi'}, 'hi'),
-    ({'translate_from': 'hi-Latn'}, 'classroom'),
-    ({'translate_from': 'fr', 'recognition_language': 'invalid'}, 'fr'),
+    ({'translate_from': 'hi-Latn'}, 'mixed'),
+    ({'translate_from': 'zh', 'recognition_language': 'mr'}, 'mr'),
     ({}, 'en-IN'),
 ])
 def test_whisper_recognition_hint_is_independent_of_translation(request_data, expected):
@@ -242,6 +300,24 @@ def test_whisper_recognition_hint_is_independent_of_translation(request_data, ex
     config = {'language': 'en-IN'}
     configure_whisper_language(config, request_data)
     assert config['language'] == expected
+
+
+@pytest.mark.parametrize('request_data', [
+    {'translate_from': 'zh'},
+    {'translate_from': 'en', 'recognition_language': 'invalid'},
+])
+def test_unsupported_recognition_configuration_is_rejected(request_data):
+    from backend.service.server import configure_whisper_language
+
+    with pytest.raises(ValueError, match='ASR|spoken language'):
+        configure_whisper_language({'language': 'en-IN'}, request_data)
+
+
+def test_whisper_language_normalization_does_not_silently_substitute_english():
+    from backend.service.asr_backends import normalize_whisper_lang
+
+    with pytest.raises(ValueError, match='does not support'):
+        normalize_whisper_lang('not-a-language')
 
 
 def test_default_backend_skips_digital_silence_without_loading():

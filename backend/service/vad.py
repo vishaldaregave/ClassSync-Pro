@@ -122,12 +122,17 @@ class Segmenter:
         self.prebuf = []             # a little buffer before speech starts, to avoid clipping the first character
         self.prebuf_max = max(1, self.pad // FRAME)
         self.speech_prob = 0.0
+        self.input_samples = 0
+        self.emitted_samples = 0
+        self.rejected_samples = 0
+        self.trimmed_samples = 0
 
     def push(self, frame):
         """Feed one frame; return a completed Utterance or None."""
         p = self.vad.prob(frame)
         self.speech_prob = p
         self.pos += FRAME
+        self.input_samples += FRAME
 
         if not self.speaking:
             self.prebuf.append((frame, p))
@@ -168,6 +173,7 @@ class Segmenter:
             cut = self.silence_run - self.pad
             if 0 < cut < audio.size:
                 audio = audio[:audio.size - cut]
+                self.trimmed_samples += cut
 
         start = self.utt_start
         end = start + audio.size
@@ -178,10 +184,12 @@ class Segmenter:
         self.prebuf = []
 
         if not has_speech:
+            self.rejected_samples += len(audio)
             return None  # too short, most likely a cough, a chair, or a page turning
 
         gap = max(0.0, (start - self.last_end) / SR)
         self.last_end = end
+        self.emitted_samples += len(audio)
         return Utterance(audio, start / SR, end / SR, gap, forced=False)
 
     # ---------- soft split: talked too long, cut at the quietest spot ----------
@@ -196,6 +204,7 @@ class Segmenter:
             k = max(min_frames, min(k + 1, n))   # the cut point goes after the silence frame
 
         audio = np.concatenate(self.buf[:k])
+        self.emitted_samples += len(audio)
         start = self.utt_start
         end = start + audio.size
 
@@ -221,7 +230,9 @@ class Segmenter:
         self.buf = []
         self.probs = []
         if not has_speech:
+            self.rejected_samples += len(audio)
             return None
         gap = max(0.0, (start - self.last_end) / SR)
         self.last_end = end
+        self.emitted_samples += len(audio)
         return Utterance(audio, start / SR, end / SR, gap, forced=False)

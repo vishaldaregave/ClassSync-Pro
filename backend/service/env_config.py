@@ -30,6 +30,7 @@ def apply_environment(cfg):
         ("INVITE_CODE", "server", "invite_code", str),
         ("PUBLIC_MODE", "server", "public", _boolean),
         ("RECORDS_DIR", "server", "records_dir", lambda path: str((BACKEND_DIR / path).resolve())),
+        ("ASR_MODE", "asr", "mode", str.lower),
         ("ASR_BACKEND", "asr", "backend", str.lower),
         ("ASR_MODEL", "asr", "model", str),
         ("ASR_DEVICE", "asr", "device", str.lower),

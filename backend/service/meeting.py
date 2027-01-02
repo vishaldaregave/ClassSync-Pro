@@ -446,8 +446,9 @@ async def meeting_slides_http(request, *, check_token):
     return web.Response(body=out, content_type="application/pdf")
 
 
-async def meeting_ws(request, *, check_token, make_ds=None, on_open=None):
-    """WebSocket endpoint for the meeting translator. Login required (like the app's other features);
+async def meeting_ws(request, *, check_token, user_key=None, has_cloud_consent=None,
+                     make_ds=None, on_open=None):
+    """WebSocket endpoint for the meeting translator. Authentication and two consent gates are required;
     the concurrency cap limits abuse.
 
     The user picks up to MAX_LANGS languages. Each gets its own Gummy realtime stream (fed the same
@@ -459,6 +460,8 @@ async def meeting_ws(request, *, check_token, make_ds=None, on_open=None):
     global _active
     if not check_token(request):
         return web.json_response({"error": "Invalid or missing token"}, status=401)
+    if not user_key:
+        return web.json_response({"error": "Authentication is required for cloud meeting translation."}, status=401)
 
     import asyncio
 
@@ -475,7 +478,33 @@ async def meeting_ws(request, *, check_token, make_ds=None, on_open=None):
                 loop.create_task(ws.send_str(json.dumps(msg, ensure_ascii=False)))
         loop.call_soon_threadsafe(_do)
 
-    session_langs = ["en", "zh"]   # subtitle languages the user selected (updated on 'start')
+    session_langs = []
+    session_cloud_authorized = False
+
+    def cloud_consent_is_active():
+        if user_key == "owner":
+            return True
+        if has_cloud_consent is None:
+            return False
+        try:
+            return bool(has_cloud_consent())
+        except Exception as exc:
+            print(f"[meeting] consent check failed closed: {exc}", flush=True)
+            return False
+
+    def stop_for_consent_withdrawal():
+        global _active
+        nonlocal engine, counted, session_cloud_authorized
+        if engine is not None:
+            engine.close()
+            engine = None
+        session_cloud_authorized = False
+        if counted:
+            _active = max(0, _active - 1)
+            counted = False
+        _send({"type": "error",
+               "msg": "External cloud consent was withdrawn; meeting audio transmission has stopped."})
+        _send({"type": "stopped"})
 
     def on_partial(text, translations):
         _send({"type": "partial", "original": text, "src": _detect_src(text), "translations": translations})
@@ -497,6 +526,9 @@ async def meeting_ws(request, *, check_token, make_ds=None, on_open=None):
         async for m in ws:
             if m.type == WSMsgType.BINARY:
                 if engine is not None:
+                    if not session_cloud_authorized or not cloud_consent_is_active():
+                        stop_for_consent_withdrawal()
+                        continue
                     engine.push(m.data)
                 continue
             if m.type != WSMsgType.TEXT:
@@ -507,34 +539,50 @@ async def meeting_ws(request, *, check_token, make_ds=None, on_open=None):
             except Exception:
                 continue
             if cmd == "start":
+                if msg.get("cloud_authorized") is not True:
+                    _send({"type": "error",
+                           "msg": "Authorize sending meeting audio to Alibaba Cloud before starting."})
+                    continue
+                if not cloud_consent_is_active():
+                    _send({"type": "error",
+                           "msg": "External cloud-processing consent is required in Privacy settings."})
+                    continue
+                langs = msg.get("langs")
+                if (not isinstance(langs, list) or not langs or len(langs) > MAX_LANGS
+                        or any(not isinstance(lang, str) or lang not in SUPPORTED_LANGS for lang in langs)
+                        or len(set(langs)) != len(langs)):
+                    _send({"type": "error",
+                           "msg": f"Select 1 to {MAX_LANGS} supported meeting languages; unsupported languages are rejected."})
+                    continue
                 if engine is not None:
                     # A stale engine (e.g. a 'stop' was lost) must not make this start a no-op -- tear it
                     # down and start fresh, so a start always produces a 'started'.
                     engine.close()
                     engine = None
+                    session_cloud_authorized = False
                     if counted:
                         _active = max(0, _active - 1)
                         counted = False
                 if _active >= _MAX_CONN:
                     _send({"type": "error", "msg": "Server busy. Please try again later."})
                     continue
-                langs = msg.get("langs")
-                if isinstance(langs, list):
-                    picked = [l for l in langs if l in SUPPORTED_LANGS][:MAX_LANGS]
-                    session_langs[:] = picked or ["en", "zh"]
+                session_langs[:] = langs
                 try:
                     engine = MultiTranslator(session_langs, on_line=on_line,
                                              on_line_update=on_line_update, on_partial=on_partial,
                                              on_correct=on_correct, make_ds=make_ds)
+                    session_cloud_authorized = True
                     _active += 1
                     counted = True
                     _send({"type": "started"})
                 except Exception as e:
+                    session_cloud_authorized = False
                     _send({"type": "error", "msg": f"{type(e).__name__}: {e}"})
             elif cmd == "stop":
                 if engine is not None:
                     engine.close()
                     engine = None
+                session_cloud_authorized = False
                 if counted:
                     _active = max(0, _active - 1)
                     counted = False

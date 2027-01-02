@@ -1,0 +1,35 @@
+{
+  "defaultSource": "en",
+  "defaultTarget": "hi",
+  "mixedSource": {
+    "code": "auto",
+    "label": "Mixed English / Hindi / Marathi (detect source)"
+  },
+  "languages": [
+    { "code": "en", "label": "English (India)", "validated": true },
+    { "code": "hi", "label": "Hindi", "validated": true },
+    { "code": "hi-Latn", "label": "Hinglish", "validated": false },
+    { "code": "mr", "label": "Marathi", "validated": true },
+    { "code": "bn", "label": "Bengali", "validated": false },
+    { "code": "ta", "label": "Tamil", "validated": false },
+    { "code": "te", "label": "Telugu", "validated": false },
+    { "code": "gu", "label": "Gujarati", "validated": false },
+    { "code": "kn", "label": "Kannada", "validated": false },
+    { "code": "ml", "label": "Malayalam", "validated": false },
+    { "code": "or", "label": "Odia", "validated": false },
+    { "code": "pa", "label": "Punjabi", "validated": false },
+    { "code": "as", "label": "Assamese", "validated": false },
+    { "code": "ur", "label": "Urdu", "validated": false },
+    { "code": "sa", "label": "Sanskrit", "validated": false },
+    { "code": "ne", "label": "Nepali", "validated": false },
+    { "code": "sd", "label": "Sindhi", "validated": false },
+    { "code": "kok", "label": "Konkani", "validated": false },
+    { "code": "ks", "label": "Kashmiri", "validated": false },
+    { "code": "doi", "label": "Dogri", "validated": false },
+    { "code": "mai", "label": "Maithili", "validated": false },
+    { "code": "mni", "label": "Manipuri", "validated": false },
+    { "code": "sat", "label": "Santali", "validated": false },
+    { "code": "brx", "label": "Bodo", "validated": false },
+    { "code": "zh", "label": "Chinese", "validated": false }
+  ]
+}

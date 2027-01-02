@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 export interface SelectOption {
   value: string;
   label: string;
+  disabled?: boolean;
 }
 
 interface SelectProps {
@@ -111,8 +112,9 @@ export default function Select({
                 <button
                   key={o.value}
                   type="button"
+                  disabled={o.disabled}
                   onClick={() => { onChange(o.value); setOpen(false); }}
-                  className={`w-full flex items-center gap-2 text-left ${block ? 'text-sm' : 'text-xs'} px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${on ? 'bg-accent-50 text-accent-700 font-medium' : 'text-foreground-700 hover:bg-background-100'}`}
+                  className={`w-full flex items-center gap-2 text-left ${block ? 'text-sm' : 'text-xs'} px-2.5 py-2 rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${o.disabled ? '' : 'cursor-pointer'} ${on ? 'bg-accent-50 text-accent-700 font-medium' : 'text-foreground-700 hover:bg-background-100'}`}
                 >
                   <i className={`ri-check-line text-sm flex-shrink-0 ${on ? 'opacity-100' : 'opacity-0'}`}></i>
                   <span className="truncate">{o.label}</span>

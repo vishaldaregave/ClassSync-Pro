@@ -10,7 +10,7 @@ def test_root_env_overlays_config_without_overriding_process(tmp_path, monkeypat
     monkeypatch.setattr(env_config, "BACKEND_DIR", tmp_path / "backend")
     (tmp_path / ".env").write_text(
         'PORT=5901\nRECORDS_DIR=records\nINVITE_CODE=\nREQUIRE_TOKEN=true\nPUBLIC_MODE=false\n'
-        'DATA_RESIDENCY_REGION=in\nALLOW_CROSS_BORDER_TRANSFER=false\nASR_BACKEND=indicconformer\n'
+        'DATA_RESIDENCY_REGION=in\nALLOW_CROSS_BORDER_TRANSFER=false\nASR_MODE=auto\nASR_BACKEND=indicconformer\n'
         'ASR_MODEL=D:/Models/Whisper-Turbo\n'
         'SMTP_FROM_NAME="Classroom Captions"\n',
         encoding="utf-8",
@@ -24,6 +24,7 @@ def test_root_env_overlays_config_without_overriding_process(tmp_path, monkeypat
         assert cfg["server"]["public"] is False
         assert Path(cfg["server"]["records_dir"]) == tmp_path / "backend" / "records"
         assert cfg["asr"]["backend"] == "indicconformer"
+        assert cfg["asr"]["mode"] == "auto"
         assert cfg["asr"]["model"] == "D:/Models/Whisper-Turbo"
         assert cfg["privacy"] == {"data_residency_region": "in", "allow_cross_border": False}
         assert mailer._cfg()["name"] == "Classroom Captions"

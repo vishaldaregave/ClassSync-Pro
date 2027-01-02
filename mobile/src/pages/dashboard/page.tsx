@@ -67,6 +67,12 @@ export default function DashboardHome() {
     return [...refs, ...createdSessions];
   }, [createdSessions]);
 
+  const distinctCourses = useMemo(() => {
+    const counts = new Map<string, number>();
+    allSessions.forEach((session) => counts.set(session.title, (counts.get(session.title) || 0) + 1));
+    return Array.from(counts, ([name, recordings]) => ({ name, recordings, schedule: 0 }));
+  }, [allSessions]);
+
   const stats = [
     { label: 'Total courses', value: dashboardStats.totalCourses + createdSessions.length, suffix: ' courses', icon: 'ri-book-open-line', color: 'accent' },
     { label: 'Recording time', value: dashboardStats.totalRecordingMinutes, suffix: ' min', icon: 'ri-mic-line', color: 'primary' },
@@ -402,8 +408,11 @@ export default function DashboardHome() {
       <CourseTypeModal
         isOpen={showCourseTypes}
         onClose={() => setShowCourseTypes(false)}
-        sessions={allSessions}
-        tags={tags}
+        courses={distinctCourses}
+        onSelect={(name) => {
+          setShowCourseTypes(false);
+          navigate('/course-detail?name=' + encodeURIComponent(name));
+        }}
       />
 
       <SummaryListModal

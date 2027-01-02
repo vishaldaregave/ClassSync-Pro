@@ -7,6 +7,12 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from .base import VADChunkedProvider
+from ..languages import (
+    DEFAULT_ASR_LANGUAGE,
+    canonical_asr_language,
+    provider_language,
+    provider_language_options,
+)
 
 WHISPER_LANGUAGES = {
     "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da", "de", "el", "en",
@@ -24,23 +30,24 @@ def normalize_whisper_lang(lang_code: str) -> str:
         return "en"
     code = str(lang_code).strip().lower().replace("_", "-")
     primary = code.split("-")[0]
-    return primary if primary in WHISPER_LANGUAGES else "en"
+    if primary not in WHISPER_LANGUAGES:
+        raise ValueError(f"Whisper does not support language code {lang_code!r}.")
+    return primary
+
+
+_MIXED_LANGUAGES = frozenset(provider_language("mixed", "whisper")["detectionLanguages"])
 
 
 class WhisperProvider(VADChunkedProvider):
     name = "whisper"
     has_native_streaming = False
 
-    supported_languages: List[Dict[str, str]] = [
-        {"code": "en", "name": "English"},
-        {"code": "hi", "name": "Hindi"},
-        {"code": "mr", "name": "Marathi"},
-        {"code": "es", "name": "Spanish"},
-        {"code": "fr", "name": "French"},
-        {"code": "de", "name": "German"},
-        {"code": "ja", "name": "Japanese"},
-        {"code": "zh", "name": "Chinese"},
-    ]
+    supported_languages: List[Dict[str, str]] = provider_language_options("whisper")
+
+    def stream_start(self, session_id: str, language: str = DEFAULT_ASR_LANGUAGE) -> None:
+        canonical = canonical_asr_language(language)
+        provider_language(canonical, "whisper")
+        super().stream_start(session_id, canonical)
 
     def __init__(self, cfg: Optional[Dict[str, Any]] = None):
         super().__init__(cfg)
@@ -50,6 +57,8 @@ class WhisperProvider(VADChunkedProvider):
         self.cpu_threads = a_cfg.get("cpu_threads", 8)
         self.beam_size = a_cfg.get("beam_size", 2)
         self.local_files_only = a_cfg.get("local_files_only", True)
+        hotwords = a_cfg.get("_whisper_hotwords", a_cfg.get("hotwords", ""))
+        self.hotwords = ", ".join(hotwords) if isinstance(hotwords, (list, tuple)) else str(hotwords or "")
         self._model = None
 
     def _lazy_init(self) -> None:
@@ -72,7 +81,15 @@ class WhisperProvider(VADChunkedProvider):
             return ""
         self._lazy_init()
 
-        lang = normalize_whisper_lang(language)
+        mixed = language in ("mixed", "classroom")
+        if mixed and self._model.model.is_multilingual:
+            _, _, probabilities = self._model.detect_language(audio=audio_float32)
+            candidates = [(code, confidence) for code, confidence in probabilities
+                          if code in _MIXED_LANGUAGES]
+            lang = max(candidates, key=lambda candidate: candidate[1], default=(None, 0))[0]
+        else:
+            lang = None if mixed else normalize_whisper_lang(language)
+        hotwords = self.hotwords.strip() or None
         if self._model is not None:
             try:
                 segs, _ = self._model.transcribe(
@@ -83,6 +100,7 @@ class WhisperProvider(VADChunkedProvider):
                     vad_filter=False,
                     temperature=0.0,
                     no_speech_threshold=0.6,
+                    hotwords=hotwords,
                 )
                 return " ".join(s.text.strip() for s in segs if s.text and s.text.strip())
             except Exception as e:

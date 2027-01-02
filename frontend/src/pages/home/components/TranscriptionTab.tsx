@@ -44,6 +44,10 @@ interface TranscriptionTabProps {
   shots: Shot[];
   courses: Course[];
   onEditLine: (lineId: number, text: string) => Promise<void>;
+  onRetryTranslation?: (lineId: number) => Promise<{
+    status: 'translated' | 'already_target';
+    translated_text?: string;
+  }>;
   /** Manually mark/unmark a line as a highlight (marked line-by-line in history, persisted) */
   onMarkLine?: (lineId: number, kind: 'key' | 'define' | null) => void;
   /** Post-class one-click supplementary highlighting: DeepSeek marks the definitions/key points the real-time rules missed; resolves to how many were added */
@@ -89,7 +93,7 @@ function singleWordDiff(before: string, after: string): [string, string] | null 
 export default function TranscriptionTab({
   sid, sessionTitle, onGenerateSummary, onEndRecording, onStartRecording, autoStartNaming, initialCourseName, renameSid, onRenameSession, isGenerating, live, historyLines, shots, courses, subjectTags,
   note, noteStatus, canNote, onNoteChange,
-  onEditLine, onMarkLine, onAutoHighlight, onRenameSpeaker, onProposeCorrection, onShoot, onDeleteShot, onNoteShot, canEdit,
+  onEditLine, onRetryTranslation, onMarkLine, onAutoHighlight, onRenameSpeaker, onProposeCorrection, onShoot, onDeleteShot, onNoteShot, canEdit,
   playerRef, focusLineId, courseware, onCourseware,
 }: TranscriptionTabProps) {
   const t = useT();
@@ -117,6 +121,10 @@ export default function TranscriptionTab({
   const [spkDraft, setSpkDraft] = useState('');
   const [highlighting, setHighlighting] = useState(false);
   const [hlMsg, setHlMsg] = useState('');
+  const [captionMode, setCaptionMode] = useState<'bilingual' | 'original' | 'translated'>('bilingual');
+  const [retryingTranslations, setRetryingTranslations] = useState<number[]>([]);
+  const [retryTranslations, setRetryTranslations] = useState<Record<number, string>>({});
+  const [retryTranslationErrors, setRetryTranslationErrors] = useState<Record<number, string>>({});
 
   const runAutoHighlight = async () => {
     if (!onAutoHighlight || highlighting) return;
@@ -146,11 +154,32 @@ export default function TranscriptionTab({
   };
 
   const isLive = live.lines.length > 0 || live.running;
+  const retryTranslation = async (lineId: number) => {
+    if (!onRetryTranslation || retryingTranslations.includes(lineId)) return;
+    setRetryingTranslations((ids) => [...ids, lineId]);
+    setRetryTranslationErrors((errors) => ({ ...errors, [lineId]: '' }));
+    try {
+      const result = await onRetryTranslation(lineId);
+      if (result.status === 'translated' && result.translated_text) {
+        setRetryTranslations((translations) => ({ ...translations, [lineId]: result.translated_text! }));
+      } else {
+        setRetryTranslationErrors((errors) => ({ ...errors, [lineId]: 'This caption is already in the selected language.' }));
+      }
+    } catch (error) {
+      setRetryTranslationErrors((errors) => ({
+        ...errors,
+        [lineId]: error instanceof Error ? error.message : 'Translation retry failed.',
+      }));
+    } finally {
+      setRetryingTranslations((ids) => ids.filter((id) => id !== lineId));
+    }
+  };
   const liveMapped: TranscriptLine[] = live.lines.map((l) => ({
     id: l.id, ts: l.ts, speaker: l.speaker, speaker_id: l.speaker_id,
     text: l.text, kind: l.kind, new_para: l.new_para,
     highlight_spans: l.highlight_spans,
     start: l.start, end: l.end, translation: l.translation,
+    translation_status: l.translation_status, translation_error: l.translation_error,
   } as TranscriptLine));
   // Continued recording: show the old transcript + what's newly said, joined together (when sid == the session being recorded and history exists);
   // For a fresh session historyLines is empty, so only live remains.
@@ -357,6 +386,23 @@ export default function TranscriptionTab({
                 <i className="ri-add-line text-xs"></i>
               </button>
             </div>
+            <div role="group" aria-label="Caption display mode" className="flex rounded-full border border-background-200 p-0.5">
+              {([
+                ['bilingual', 'Both'],
+                ['original', 'Original'],
+                ['translated', 'Translation'],
+              ] as const).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={captionMode === mode}
+                  onClick={() => setCaptionMode(mode)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] ${captionMode === mode ? 'bg-accent-500 text-white' : 'text-foreground-500 hover:bg-background-100'}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             {shots.length > 0 && !isLive && (
               <label className="flex items-center gap-1.5 text-xs text-foreground-500 cursor-pointer">
                 <input type="checkbox" checked={shotsOnly} onChange={(e) => setShotsOnly(e.target.checked)} className="cursor-pointer" />
@@ -447,6 +493,8 @@ export default function TranscriptionTab({
               <div className="space-y-3">
                 {lines.map((l, i) => {
                   const before = shotsBefore(l, lines[i - 1]);
+                  const translatedText = l.translation || retryTranslations[l.id];
+                  const retryable = ['failed', 'unavailable', 'cancelled'].includes(l.translation_status || '');
                   return (
                     <div key={l.id}>
                       {before.length > 0 && (
@@ -479,7 +527,7 @@ export default function TranscriptionTab({
                             <i className={l.kind === 'key' ? 'ri-star-fill' : 'ri-star-line'}></i>
                           </button>
                         )}
-                        {editingId === l.id ? (
+                        {captionMode !== 'translated' && editingId === l.id ? (
                           <span className="flex flex-wrap items-center gap-2 mt-1">
                             <textarea
                               value={draft}
@@ -498,7 +546,7 @@ export default function TranscriptionTab({
                               <span className="text-[11px] text-foreground-300">{t('esc_to_exit')}</span>
                             </span>
                           </span>
-                        ) : (
+                        ) : captionMode !== 'translated' ? (
                           <>
                             {/* Click the text -> seek the recording to this line */}
                             <span
@@ -521,12 +569,35 @@ export default function TranscriptionTab({
                               </button>
                             )}
                           </>
-                        )}
-                        {l.edited && <span className="text-xs text-accent-500 ml-2">{t('edited')}</span>}
-                        {l.translation && (
+                        ) : null}
+                        {captionMode !== 'translated' && l.edited && <span className="text-xs text-accent-500 ml-2">{t('edited')}</span>}
+                        {captionMode !== 'original' && translatedText && (
                           <div className="mt-1 flex items-start gap-1.5 text-[0.92em] leading-snug text-sky-700 bg-sky-50 border-l-2 border-sky-300 rounded-r px-2 py-1 break-words [overflow-wrap:anywhere]">
                             <i className="ri-translate-2 text-sky-400 mt-0.5 flex-shrink-0"></i>
-                            <span className="break-words [overflow-wrap:anywhere]">{l.translation}</span>
+                            <span className="break-words [overflow-wrap:anywhere]">{translatedText}</span>
+                          </div>
+                        )}
+                        {captionMode !== 'original' && !translatedText && l.translation_status && (
+                          <div className="mt-1 text-xs text-foreground-400" role="status">
+                            {l.translation_status === 'pending' ? 'Translating…' :
+                              l.translation_status === 'not_needed' ? 'Already in the selected language.' :
+                                l.translation_status === 'cancelled' ? 'Translation unfinished.' :
+                                  l.translation_status === 'unavailable' ? 'Translation unavailable.' :
+                                    'Translation failed.'}
+                            {l.translation_error && <span className="ml-1">{l.translation_error}</span>}
+                            {retryable && !live.running && onRetryTranslation && (
+                              <button
+                                type="button"
+                                onClick={() => void retryTranslation(l.id)}
+                                disabled={retryingTranslations.includes(l.id)}
+                                className="ml-2 text-accent-600 underline disabled:opacity-50"
+                              >
+                                {retryingTranslations.includes(l.id) ? 'Retrying…' : 'Retry'}
+                              </button>
+                            )}
+                            {retryTranslationErrors[l.id] && (
+                              <span className="ml-1 text-red-600">{retryTranslationErrors[l.id]}</span>
+                            )}
                           </div>
                         )}
                       </div>

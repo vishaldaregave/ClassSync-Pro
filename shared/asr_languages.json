@@ -1,0 +1,110 @@
+{
+  "defaultProfile": "en-IN",
+  "defaultSelection": "follow_translation_source",
+  "followTranslationSource": "follow_translation_source",
+  "mixedProfile": "mixed",
+  "mixedOfflineNote": "Offline mixed-language recognition detects one language per VAD chunk; language switches inside a chunk may be misrecognized.",
+  "sourceAliases": {
+    "en": "en-IN",
+    "en-IN": "en-IN",
+    "hi": "hi",
+    "hi-Latn": "mixed",
+    "mr": "mr"
+  },
+  "legacyAliases": {
+    "en": "en-IN",
+    "classroom": "mixed"
+  },
+  "selectionOptions": [
+    {
+      "id": "follow_translation_source",
+      "label": "Follow translation source"
+    },
+    {
+      "id": "en-IN",
+      "label": "English (India)"
+    },
+    {
+      "id": "hi",
+      "label": "Hindi"
+    },
+    {
+      "id": "mr",
+      "label": "Marathi"
+    },
+    {
+      "id": "mixed",
+      "label": "Mixed English / Hindi / Marathi"
+    }
+  ],
+  "profiles": [
+    {
+      "id": "en-IN",
+      "label": "English (India)",
+      "providers": {
+        "deepgram": {
+          "language": "en-IN",
+          "languageHints": []
+        },
+        "whisper": {
+          "language": "en",
+          "detectionLanguages": []
+        }
+      }
+    },
+    {
+      "id": "hi",
+      "label": "Hindi",
+      "providers": {
+        "deepgram": {
+          "language": "hi",
+          "languageHints": []
+        },
+        "whisper": {
+          "language": "hi",
+          "detectionLanguages": []
+        }
+      }
+    },
+    {
+      "id": "mr",
+      "label": "Marathi",
+      "providers": {
+        "deepgram": {
+          "language": "mr",
+          "languageHints": []
+        },
+        "whisper": {
+          "language": "mr",
+          "detectionLanguages": []
+        }
+      }
+    },
+    {
+      "id": "mixed",
+      "label": "Mixed English / Hindi / Marathi",
+      "providers": {
+        "deepgram": {
+          "language": "multi",
+          "languageHints": [
+            "en",
+            "hi",
+            "mr"
+          ]
+        },
+        "whisper": {
+          "language": "mixed",
+          "detectionLanguages": [
+            "en",
+            "hi",
+            "mr"
+          ]
+        }
+      }
+    }
+  ],
+  "endpointing": {
+    "defaultMs": 450,
+    "multilingualMs": 100
+  }
+}

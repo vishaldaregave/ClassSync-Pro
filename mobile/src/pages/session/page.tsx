@@ -91,6 +91,8 @@ export default function SessionDetailPage() {
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
+  const [captionMode, setCaptionMode] = useState<'bilingual' | 'original' | 'translated'>('bilingual');
+  const [retryingTranslation, setRetryingTranslation] = useState<number | null>(null);
 
   const audioUrl = sid ? `${getServerUrl()}/api/audio/${encodeURIComponent(sid)}?token=${encodeURIComponent(getToken())}` : '';
   const showPlayer = !!sid && audioOk;
@@ -114,6 +116,26 @@ export default function SessionDetailPage() {
       setSaveError(e instanceof Error ? e.message : 'Failed to save');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const retryTranslation = async (lineId: number) => {
+    if (!sid || retryingTranslation !== null) return;
+    setRetryingTranslation(lineId);
+    setSaveError('');
+    try {
+      const result = await apiFetch<{ status: string }>(
+        `/api/transcript/${encodeURIComponent(sid)}/translation/${lineId}/retry`,
+        { method: 'POST' },
+      );
+      if (result.status === 'already_target') {
+        setSaveError('This caption is already in the selected language.');
+      }
+      await refresh();
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : 'Translation retry failed');
+    } finally {
+      setRetryingTranslation(null);
     }
   };
 
@@ -227,10 +249,24 @@ export default function SessionDetailPage() {
 
             {saveError && <p className="text-xs text-red-600 mb-2">{saveError}</p>}
 
+            <div role="group" aria-label="Caption display mode" className="mb-3 flex gap-1">
+              {([
+                ['bilingual', 'Both'],
+                ['original', 'Original'],
+                ['translated', 'Translation'],
+              ] as const).map(([mode, label]) => (
+                <button key={mode} type="button" aria-pressed={captionMode === mode}
+                  onClick={() => setCaptionMode(mode)}
+                  className={`rounded-full px-3 py-1 text-xs ${captionMode === mode ? 'bg-accent-500 text-white' : 'bg-background-50 text-foreground-500 border border-background-200'}`}>
+                  {label}
+                </button>
+              ))}
+            </div>
+
             <div className="space-y-1">
               {lines.map((line) => {
                 const active = showPlayer && (line.start ?? 0) <= curTime && curTime < (line.end ?? (line.start ?? 0) + 3);
-                const editing = editingId === line.line_id;
+                const editing = editingId === line.line_id && captionMode !== 'translated';
                 return (
                   <div
                     key={line.line_id}
@@ -268,18 +304,44 @@ export default function SessionDetailPage() {
                         ) : (
                           <>
                             {/* Tap text -> seek recording to this line */}
-                            <span
-                              onClick={() => seek(line.start ?? 0)}
-                              className={`text-sm text-foreground-700 leading-relaxed ${showPlayer ? 'cursor-pointer' : ''}`}
-                            >
-                              {line.text}
-                            </span>
-                            <button
-                              onClick={() => { setEditingId(line.line_id); setDraft(line.text); setSaveError(''); }}
-                              className="ml-2 align-middle text-[11px] text-foreground-400 hover:text-accent-600 active:scale-95 inline-flex items-center gap-0.5"
-                            >
-                              <i className="ri-pencil-line"></i>Edit
-                            </button>
+                            {captionMode !== 'translated' && (
+                              <>
+                                <span
+                                  onClick={() => seek(line.start ?? 0)}
+                                  className={`text-sm text-foreground-700 leading-relaxed ${showPlayer ? 'cursor-pointer' : ''}`}
+                                >
+                                  {line.text}
+                                </span>
+                                <button
+                                  onClick={() => { setEditingId(line.line_id); setDraft(line.text); setSaveError(''); }}
+                                  className="ml-2 align-middle text-[11px] text-foreground-400 hover:text-accent-600 active:scale-95 inline-flex items-center gap-0.5"
+                                >
+                                  <i className="ri-pencil-line"></i>Edit
+                                </button>
+                              </>
+                            )}
+                            {captionMode !== 'original' && line.translation && (
+                              <p className="mt-1 rounded-r border-l-2 border-sky-300 bg-sky-50 px-2 py-1 text-sm leading-relaxed text-sky-700">
+                                {line.translation}
+                              </p>
+                            )}
+                            {captionMode !== 'original' && !line.translation && line.translation_status && (
+                              <p className="mt-1 text-xs text-foreground-400" role="status">
+                                {line.translation_status === 'pending' ? 'Translating…' :
+                                  line.translation_status === 'not_needed' ? 'Already in the selected language.' :
+                                    line.translation_status === 'cancelled' ? 'Translation unfinished.' :
+                                      line.translation_status === 'unavailable' ? 'Translation unavailable.' :
+                                        'Translation failed.'}
+                                {line.translation_error && <span className="ml-1">{line.translation_error}</span>}
+                                {['failed', 'unavailable', 'cancelled'].includes(line.translation_status) && (
+                                  <button onClick={() => void retryTranslation(line.line_id)}
+                                    disabled={retryingTranslation !== null}
+                                    className="ml-2 text-accent-600 underline disabled:opacity-50">
+                                    {retryingTranslation === line.line_id ? 'Retrying…' : 'Retry'}
+                                  </button>
+                                )}
+                              </p>
+                            )}
                           </>
                         )}
                       </div>
